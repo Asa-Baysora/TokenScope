@@ -516,6 +516,13 @@ toggle + login-persistent setup is the planned feature pass.
   no org id → `"Couldn't find org ID in cookie"`; 401/403 →
   `"Cookie rejected (expired?) — re-copy it"`; other non-200 → `"HTTP <code>"`;
   bad JSON → `"Couldn't parse usage response"`; network → `"Network error: …"`.
+- **Pace (`LimitPace.swift`, in memory only):** each successful poll appends one
+  `LimitSample(at, utilization, resetsAt)` per window to a ring of ≤360 (`LimitSampleRing`;
+  a changed `resetsAt` beyond 60 s, or a utilization drop >1 pt, clears the ring — never
+  mixes two windows). `LimitsManager.pace(for: "five_hour")` computes on demand (not
+  published, no timers): least-squares slope over the last 60 min → `LimitPace(slopePerHour,
+  projectedFullAt, reachesBeforeReset)`; nil when <3 samples, <30 min of span, the samples span a
+  reset, or the slope ≤ 0. Checked in `tools/verify-models.swift`.
 - **Scope:** covers claude.ai web + desktop + Claude Code; **excludes Ollama**.
   Unofficial endpoint. Adapted from ClaudeUsageBar.
 

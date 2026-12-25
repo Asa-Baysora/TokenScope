@@ -19,6 +19,7 @@ swiftc Sources/TokenScope/Models.swift \
   Sources/TokenScope/ProcessReaper.swift \
   Sources/TokenScope/Fmt.swift \
   Sources/TokenScope/PollSupport.swift \
+  Sources/TokenScope/LimitPace.swift \
   tools/verify-models.swift \
   -o "$cache_root/model-checks"
 "$cache_root/model-checks"
