@@ -132,6 +132,31 @@ struct ModelChecks {
                    "nearest limit is computed from available windows")
         try expect(LimitRailPresentation.nearestID(in: []) == nil,
                    "empty limit rail has no fabricated nearest window")
+        // Stale limits: error or past reset time; stale cells are never "nearest".
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = TimeZone(identifier: "UTC")!
+        let now = Date(timeIntervalSince1970: 1_798_113_600)   // Thu 2026-12-24 12:00 UTC
+        try expect(!LimitRailPresentation.isStale(resetsAt: now.addingTimeInterval(60), sourceHasError: false, now: now)
+                   && !LimitRailPresentation.isStale(resetsAt: nil, sourceHasError: false, now: now)
+                   && LimitRailPresentation.isStale(resetsAt: now.addingTimeInterval(60), sourceHasError: true, now: now)
+                   && LimitRailPresentation.isStale(resetsAt: now.addingTimeInterval(-1), sourceHasError: false, now: now)
+                   && LimitRailPresentation.isStale(resetsAt: now, sourceHasError: false, now: now),
+                   "stale = source error or reset time in the past")
+        var staleRail = rail
+        staleRail[2].stale = true   // claude-primary was the nearest
+        try expect(LimitRailPresentation.nearestID(in: staleRail) == "claude-secondary"
+                   && LimitRailPresentation.nearestID(in: staleRail.map { var r = $0; r.stale = true; return r }) == nil,
+                   "stale readings never count as nearest")
+        func reset(_ secs: Double?) -> String {
+            LimitRailPresentation.resetText(secs.map { now.addingTimeInterval($0) }, now: now, calendar: utc)
+        }
+        try expect(reset(nil) == "reset —" && reset(-5) == "resetting"
+                   && reset(45 * 60 + 10) == "resets in 45m"
+                   && reset(2 * 3600 - 50) == "resets in 1h 59m"
+                   && reset(24 * 3600 - 60) == "resets in 23h 59m"
+                   && reset(24 * 3600) == "resets Fri 12:00"
+                   && reset(3 * 86400 + 21 * 3600) == "resets Mon 09:00",
+                   "reset text: relative under 24 h, weekday + time beyond")
         try expect(LimitSeverity(utilization: 59.9) == .healthy
                    && LimitSeverity(utilization: 60) == .warning
                    && LimitSeverity(utilization: 85) == .warning

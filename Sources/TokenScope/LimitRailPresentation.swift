@@ -32,6 +32,12 @@ struct LimitRailReading: Identifiable, Equatable {
     let label: String
     let utilization: Double
     let resetsAt: Date?
+    /// The reading is old news: its source reported an error (expired cookie,
+    /// 401/403, backoff) or its reset time already passed, so the percentage is
+    /// the LAST value seen, not the current one. Render dimmed, never as live.
+    var stale = false
+    /// Short human reason for tooltips ("Session expired…"); nil when unknown.
+    var staleNote: String? = nil
 
     var severity: LimitSeverity { LimitSeverity(utilization: utilization) }
     var fraction: Double { min(max(utilization / 100, 0), 1) }
@@ -49,9 +55,38 @@ enum LimitRailPresentation {
         }
     }
 
+    /// The one staleness rule shared by the rail and the menu-bar gauges: the
+    /// source has an error, or the window's reset time is already in the past.
+    static func isStale(resetsAt: Date?, sourceHasError: Bool, now: Date = Date()) -> Bool {
+        if sourceHasError { return true }
+        if let resetsAt, resetsAt <= now { return true }
+        return false
+    }
+
+    /// Reset line under a rail cell: "resets in 1h 59m" under 24 h, otherwise
+    /// "resets Fri 09:00" (weekday + local 24-hour time). `nil` date → "reset —".
+    /// Locale/zone are injected so the checks are deterministic.
+    static func resetText(_ date: Date?, now: Date = Date(),
+                          calendar: Calendar = .current) -> String {
+        guard let date else { return "reset —" }
+        let secs = date.timeIntervalSince(now)
+        if secs <= 0 { return "resetting" }
+        if secs < 24 * 3600 {
+            let mins = Int(secs / 60)
+            return mins < 60 ? "resets in \(mins)m" : "resets in \(mins / 60)h \(mins % 60)m"
+        }
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.calendar = calendar
+        f.timeZone = calendar.timeZone
+        f.dateFormat = "EEE HH:mm"
+        return "resets " + f.string(from: date)
+    }
+
     /// Ties intentionally keep the first display-ordered cell stable.
+    /// Stale readings never win: an old percentage is not "nearest".
     static func nearestID(in readings: [LimitRailReading]) -> String? {
-        ordered(readings).reduce(nil as LimitRailReading?) { best, candidate in
+        ordered(readings.filter { !$0.stale }).reduce(nil as LimitRailReading?) { best, candidate in
             guard let best else { return candidate }
             return candidate.utilization > best.utilization ? candidate : best
         }?.id

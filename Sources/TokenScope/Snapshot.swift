@@ -109,15 +109,16 @@ enum Snapshot {
     private static func snapshotLimits(_ raw: String?) -> [LimitRailReading]? {
         guard let raw else { return nil }
         let reset = Date().addingTimeInterval(2 * 3600)
+        let weekly = Date().addingTimeInterval(3 * 86400 + 21 * 3600)
         let all = [
             LimitRailReading(id: "codex-primary", provider: .codex, period: .primary,
                              label: "Codex 5h", utilization: 78, resetsAt: reset),
             LimitRailReading(id: "codex-secondary", provider: .codex, period: .secondary,
-                             label: "Codex 7d", utilization: 45, resetsAt: reset),
+                             label: "Codex 7d", utilization: 45, resetsAt: weekly),
             LimitRailReading(id: "claude-primary", provider: .claude, period: .primary,
                              label: "Claude 5h", utilization: 34, resetsAt: reset),
             LimitRailReading(id: "claude-secondary", provider: .claude, period: .secondary,
-                             label: "Claude 7d", utilization: 61, resetsAt: reset),
+                             label: "Claude 7d", utilization: 61, resetsAt: weekly),
         ]
         switch raw.lowercased() {
         case "all": return all
@@ -125,6 +126,21 @@ enum Snapshot {
         case "two": return [all[1], all[2]]
         case "one": return [all[3]]
         case "none": return []
+        case "stale":
+            // Claude lost its session (source error); Codex 5h passed its reset time.
+            var rows = all
+            rows[0] = LimitRailReading(id: "codex-primary", provider: .codex, period: .primary,
+                                       label: "Codex 5h", utilization: 78,
+                                       resetsAt: Date().addingTimeInterval(-600),
+                                       stale: true, staleNote: "Reset time has passed")
+            rows[2] = LimitRailReading(id: "claude-primary", provider: .claude, period: .primary,
+                                       label: "Claude 5h", utilization: 34, resetsAt: reset,
+                                       stale: true, staleNote: "Session expired (401)")
+            rows[3] = LimitRailReading(id: "claude-secondary", provider: .claude, period: .secondary,
+                                       label: "Claude 7d", utilization: 91,
+                                       resetsAt: Date().addingTimeInterval(3 * 86400 + 21 * 3600),
+                                       stale: true, staleNote: "Session expired (401)")
+            return rows
         default: return nil
         }
     }

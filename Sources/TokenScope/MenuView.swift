@@ -372,44 +372,53 @@ struct MenuView: View {
             return LimitRailPresentation.ordered(snapshotLimitReadings)
         }
         var readings: [LimitRailReading] = []
+        let now = Date()
         func add(_ window: LimitWindow?, provider: LimitRailProvider,
-                 period: LimitRailPeriod, fallback: String) {
+                 period: LimitRailPeriod, fallback: String, error: String?) {
             guard let window else { return }
             let owner = provider == .codex ? "Codex" : "Claude"
             let duration = window.period?.trimmingCharacters(in: .whitespacesAndNewlines)
             let displayDuration = (duration?.isEmpty == false ? duration : nil) ?? fallback
+            let stale = LimitRailPresentation.isStale(
+                resetsAt: window.resetsAt, sourceHasError: error != nil, now: now)
             readings.append(LimitRailReading(
                 id: "\(provider.rawValue):\(window.id)", provider: provider, period: period,
                 label: "\(owner) \(displayDuration)",
-                utilization: window.utilization, resetsAt: window.resetsAt))
+                utilization: window.utilization, resetsAt: window.resetsAt,
+                stale: stale, staleNote: stale ? (error ?? "Reset time has passed") : nil))
         }
 
+        let codexError = codexUsesCookie ? chatGPTLimits.errorMessage : nil
         add(codexWindows.first { $0.id == "codex-primary" }, provider: .codex,
-            period: .primary, fallback: "5h")
+            period: .primary, fallback: "5h", error: codexError)
         add(codexWindows.first { $0.id == "codex-secondary" }, provider: .codex,
-            period: .secondary, fallback: "7d")
+            period: .secondary, fallback: "7d", error: codexError)
         add(limits.windows.first { $0.id == "five_hour" }, provider: .claude,
-            period: .primary, fallback: "5h")
+            period: .primary, fallback: "5h", error: limits.errorMessage)
         add(limits.windows.first { $0.id == "seven_day" }, provider: .claude,
-            period: .secondary, fallback: "7d")
+            period: .secondary, fallback: "7d", error: limits.errorMessage)
         return LimitRailPresentation.ordered(readings)
+    }
+
+    private func openConnectionSettings() {
+        settingsPanel = .connections
+        activeTabRaw = Tab.settings.rawValue
     }
 
     @ViewBuilder private var redesignedLimitsRail: some View {
         let readings = limitRailReadings
         if readings.isEmpty {
-            Button {
-                settingsPanel = .connections
-                activeTabRaw = Tab.settings.rawValue
-            } label: {
+            // Same 81 pt as the populated rail: a shorter empty rail would make
+            // the popup change height when limits connect/disconnect.
+            Button { openConnectionSettings() } label: {
                 HStack(spacing: 7) {
                     Image(systemName: "gauge.with.dots.needle.33percent")
                     Text(codexConfigured || limits.connected
-                         ? "Awaiting quota data" : "Connect limits to show the nearest cap")
+                         ? "Awaiting quota data" : "Connect claude.ai / ChatGPT to show limits")
                     Spacer()
-                    Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold))
+                    Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold))
                 }
-                .font(.system(size: 11.5))
+                .font(.system(size: 12))
                 .foregroundStyle(.secondary)
                 .padding(.horizontal, 11).padding(.vertical, 10)
                 .frame(maxWidth: .infinity)
@@ -417,9 +426,10 @@ struct MenuView: View {
             }
             .buttonStyle(.plain)
             .frame(height: 81)
+            .accessibilityLabel("Limits not connected. Open Settings, Connections.")
         } else {
             let nearest = LimitRailPresentation.nearestID(in: readings)
-            HStack(alignment: .top, spacing: 6) {
+            HStack(alignment: .top, spacing: 4) {
                 ForEach(readings) { reading in
                     limitRailCell(reading, nearest: reading.id == nearest)
                         .frame(maxWidth: .infinity)
@@ -429,52 +439,68 @@ struct MenuView: View {
         }
     }
 
-    private func limitRailCell(_ reading: LimitRailReading, nearest: Bool) -> some View {
-        let color = limitColor(reading.severity)
+    @ViewBuilder private func limitRailCell(_ reading: LimitRailReading, nearest: Bool) -> some View {
+        if reading.stale {
+            Button { openConnectionSettings() } label: {
+                limitRailCellBody(reading, nearest: false)
+            }
+            .buttonStyle(.plain)
+        } else {
+            limitRailCellBody(reading, nearest: nearest)
+        }
+    }
+
+    private func limitRailCellBody(_ reading: LimitRailReading, nearest: Bool) -> some View {
+        let dark = colorScheme == .dark
+        let fill = LimitColors.fill(reading.severity)
+        let textColor: Color = reading.stale ? .secondary : LimitColors.text(reading.severity, dark: dark)
+        let pct = "\(Int(reading.utilization.rounded()))%"
+        let resetLine = reading.stale
+            ? "stale · reconnect"
+            : LimitRailPresentation.resetText(reading.resetsAt)
         return VStack(alignment: .leading, spacing: 0) {
-            Text(nearest ? "◆ NEAREST" : " ")
-                .font(.system(size: 8.5, weight: .bold))
-                .foregroundStyle(nearest ? color : Color.clear)
-                .lineLimit(1)
-                .frame(height: 11)
             Text(reading.label)
-                .font(.system(size: 9.5))
+                .font(.system(size: 10.5))
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
-                .padding(.top, 2)
-            Text("\(Int(reading.utilization.rounded()))%")
+            Text(pct)
                 .font(.system(size: 16, weight: .semibold, design: .monospaced))
-                .foregroundStyle(color)
-                .padding(.vertical, 2)
+                .foregroundStyle(textColor)
+                .padding(.top, 5).padding(.bottom, 4)
             GeometryReader { geo in
                 ZStack(alignment: .leading) {
                     Capsule().fill(Color.primary.opacity(0.09))
-                    Capsule().fill(color)
+                    Capsule().fill(reading.stale ? Color.secondary : fill)
                         .frame(width: geo.size.width * reading.fraction)
                 }
             }
             .frame(height: 3)
-            Text(reading.resetsAt.map { Self.untilString($0).replacingOccurrences(of: "in ", with: "") } ?? "reset —")
-                .font(.system(size: 8.5, design: .monospaced))
-                .foregroundStyle(.tertiary)
-                .padding(.top, 5)
+            Text(resetLine)
+                .font(.system(size: 10))
+                .foregroundStyle(.secondary)
+                .padding(.top, 7)
                 .lineLimit(1)
         }
-        .padding(.horizontal, 9).padding(.top, 8).padding(.bottom, 9)
-        .frame(minHeight: 81, alignment: .topLeading)
+        .padding(.horizontal, 6).padding(.top, 10).padding(.bottom, 9)
+        .frame(maxWidth: .infinity, minHeight: 81, maxHeight: 81, alignment: .topLeading)
         .background(RoundedRectangle(cornerRadius: 11, style: .continuous)
-            .fill(nearest ? color.opacity(0.10) : Color.primary.opacity(0.035)))
+            .fill(nearest ? fill.opacity(0.10) : Color.primary.opacity(0.035)))
         .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous)
-            .stroke(nearest ? color.opacity(0.35) : Color.primary.opacity(0.06), lineWidth: 1))
-        .help("\(reading.label): \(Int(reading.utilization.rounded()))% used\(nearest ? ", nearest limit" : "")")
+            .stroke(nearest ? fill : Color.primary.opacity(0.06), lineWidth: nearest ? 1.5 : 1))
+        .opacity(reading.stale ? 0.45 : 1)
+        .help(reading.stale
+              ? "\(reading.label): last seen \(pct) used. \(reading.staleNote ?? "Data is stale"). Click to open Settings → Connections."
+              : "\(reading.label): \(pct) used\(nearest ? ", nearest limit" : "")")
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(limitAccessibilityLabel(reading, pct: pct, nearest: nearest))
     }
 
-    private func limitColor(_ severity: LimitSeverity) -> Color {
-        switch severity {
-        case .healthy: return Self.statusGreen
-        case .warning: return Self.warningAmber
-        case .danger: return Self.dangerRed
+    private func limitAccessibilityLabel(_ r: LimitRailReading, pct: String, nearest: Bool) -> String {
+        if r.stale {
+            return "\(r.label) limit, last seen \(pct) used, stale. Reconnect in Settings."
         }
+        let reset = LimitRailPresentation.resetText(r.resetsAt)
+        return "\(r.label) limit, \(pct) used, \(reset)\(nearest ? ", nearest limit" : "")"
     }
 
     // MARK: - Redesigned facets

@@ -42,7 +42,7 @@ swiftc Sources/TokenScope/PollSupport.swift tools/verify-lightness.swift -o /tmp
 .build/release/TokenScope --snapshot /tmp/menu.png
 SNAPSHOT_PERIOD=month SNAPSHOT_HIDE_WEEKENDS=1 .build/release/TokenScope --snapshot /tmp/menu-28d.png
 # SNAPSHOT_PERIOD=today|week|month, SNAPSHOT_HIDE_WEEKENDS=0|1, SNAPSHOT_BAR_STYLE=stacked|grouped, SNAPSHOT_INCLUDE_CACHE=0|1, SNAPSHOT_CHART_MODE=bar|line
-# SNAPSHOT_TAB=usage|now|history|settings, SNAPSHOT_LIMITS=all|three|two|one|none
+# SNAPSHOT_TAB=usage|now|history|settings, SNAPSHOT_LIMITS=all|three|two|one|none|stale
 # SNAPSHOT_DETAIL=providers|sessions (Usage drill-ins), SNAPSHOT_PANEL=connections|menuBar|colors|chart|notifications (Settings panels)
 # Switches write the bare binary's `TokenScope` defaults and PERSIST between runs: set every switch explicitly in a render script.
 

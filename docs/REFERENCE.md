@@ -800,9 +800,25 @@ below it on every facet because "how close to the wall" is the primary glance.
 The rail is data-driven: only available Codex primary/secondary and Claude 5h/7d
 windows render. One to four cells divide the full width equally, so a missing window
 leaves no hole. Display order is Codex primary → Codex secondary → Claude 5h → Claude
-7d. `NEAREST` is computed from the highest available utilization. With no windows, a
-single compact connect/awaiting row replaces the cells. Color thresholds everywhere
-are `<60%` green, `60...85%` amber, and `>85%` red.
+7d. The nearest cell (highest non-stale utilization) is marked by its tint plus a 1.5 pt
+stroke in the severity color. With no windows, a single 81 pt connect/awaiting row
+("Connect claude.ai / ChatGPT to show limits ›", links to Settings → Connections)
+replaces the cells; it keeps the populated rail's height so the popup never resizes.
+
+Each cell: window label (10.5 pt), percentage, 3 pt bar, and a 10 pt `.secondary` reset
+line from `LimitRailPresentation.resetText` — `resets in 1h 59m` under 24 h, else
+`resets Fri 09:00` (weekday + local 24 h time). Fill colors (`LimitColors.fill`): `<60%`
+green, `60...85%` amber, `>85%` red. Percentage TEXT uses darker light-mode variants
+(`LimitColors.text`: #1E7B3C / #9A5A00 / #C42B30) because the bright fills fail contrast
+on white; dark mode keeps the bright colors.
+
+**Stale readings.** `LimitRailReading.stale` is set when the source has an error
+(`errorMessage` on the claude.ai / ChatGPT cookie managers) or `resetsAt` is in the past
+(`LimitRailPresentation.isStale`, pure, `now` injected). The managers keep the last
+`windows` on a 401/403, so without this the rail would show an old percentage in full
+color. A stale cell renders at 45% opacity, percentage `.secondary`, line
+`stale · reconnect`, is never "nearest", and tapping it opens Settings → Connections.
+Staleness is evaluated whenever the view re-renders; there is no extra timer.
 
 ### 9.2 The tab bar
 A **custom button row** (`HStack` of `Button`s), deliberately **not** a segmented
