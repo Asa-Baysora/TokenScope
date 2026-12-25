@@ -61,6 +61,14 @@ swiftc Sources/TokenScope/Models.swift \
 "$cache_root/transcript-checks"
 
 swiftc Sources/TokenScope/Models.swift \
+  Sources/TokenScope/ClaudeTranscriptParser.swift \
+  Sources/TokenScope/ProjectResolver.swift \
+  Sources/TokenScope/Pricing.swift \
+  tools/verify-pricing.swift \
+  -o "$cache_root/pricing-checks"
+"$cache_root/pricing-checks"
+
+swiftc Sources/TokenScope/Models.swift \
   Sources/TokenScope/CodexHistory.swift \
   Sources/TokenScope/HistoryFold.swift \
   tools/verify-window.swift \

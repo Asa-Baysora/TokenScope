@@ -772,6 +772,34 @@ Exactly one copy is counted:
 - The 1 Hz clock timer runs **only while `liveCalls` is non-empty**
   (`startTickingIfNeeded`) and stops itself when they drain — no idle wakeups.
 
+### 7.8 Pricing — `Pricing.swift`
+API-equivalent LIST prices (not subscription cost), pure and table-driven;
+`Pricing.cost(of:) -> Double?` returns **nil ("unpriced")** for any model not in
+`Pricing.table` and for every non-Claude provider (local models cost $0 and are never
+priced from Claude's table). `Pricing.asOf` is the price date. Cache writes: 5-minute TTL
+= 1.25× input, 1-hour = 2× input (split by `cacheCreation1hTokens`; events recorded before
+that field existed price as 5-minute writes, a floor). Reasoning is a subset of output, never
+added again. Advisor events (" (advisor)") price as their base model; a `[1m]` suffix and case are
+ignored; Bedrock/gateway ids are unpriced. Estimated-output events yield a floor cost.
+
+| Model | in / out / cache read ($/MTok) | Validation vs Claude Code `cost-state` |
+|---|---|---|
+| fable-5-2 | 8 / 40 / 0.20 | aggregate: 5/5 rows ≤2% (n small; no per-call-matchable session) |
+| fable-5-1 | 10 / 50 / 0.25 | per-call: 8/8 sessions ≤2% (max 1.1%); aggregate 47/49 rows, median 1.0000 |
+| opus-5-5 | 4 / 20 / 0.20 | per-call: 32/32 exact; aggregate 148/151 rows, median 1.0000 |
+| opus-5 | 5 / 25 / 0.50 | aggregate: 22/22 rows ≤0.13% |
+| opus-4-8 | 5 / 25 / 0.50 | aggregate: 2/2 rows exact (thin evidence) |
+| sonnet-5-5 | 2 / 10 / 0.10 | per-call: 41/42 sessions ≤2% (max 4.6%); aggregate 72/78, median 1.0000 |
+| sonnet-5 | 2 / 10 / 0.20 | aggregate: 9/9 rows exact |
+| haiku-5-5 | 0.10 / 0.50 / 0.01 | flat fails (0/26); **prompt > 100,000 tokens ⇒ every class ×5, per call: 26/26 sessions ≤2%** (boundary is `>`; the exact 100,000 edge is untested) |
+
+`claude-opus-5-6` and `claude-sonnet-5-6` are absent from the table on purpose (Claude Code
+itself marks them unknown-cost): unpriced. Residual aggregate outliers are multi-million-token
+session totals where the TTL split cannot be reconstructed exactly. Method: per session ×
+model, Claude Code's own token counts plus the transcript-derived 1h share, compared with
+`costUSD`; sessions with `hasUnknownModelCost` excluded. `tools/verify-pricing.swift` is the pure
+regression (rates, TTL split, tier edge, advisor, unpriced cases).
+
 ---
 
 ## 8. Provider identity, colors, and brand marks
@@ -1296,6 +1324,9 @@ the rationale lives here.
 |---|---|
 | `TokenScopeApp.swift` | `@main` dispatch, `AppServices` wiring, `MenuBarExtra` scene, menu-bar image assembly, `--snapshot/--gauges/--menubar` |
 | `Models.swift` | `UsageOrigin`, `EventSource`, `UsageEvent`, `LiveCall`, `Totals`, `SessionAgg`, `StatsPeriod`, `DayStat`, `DayAgg` |
+| `Pricing.swift` | API-equivalent list prices + `Pricing.cost(of:)` (nil = unpriced); see §7.8 |
+| `ProjectResolver.swift` | cwd → git-root project name (worktrees folded, cached) |
+| `TranscriptWalk.swift` | incremental per-root transcript discovery (dir-mtime pruned) |
 | `LimitRailPresentation.swift` | pure adaptive-rail ordering, nearest selection, and limit severity thresholds |
 | `UsageStore.swift` | event window, history, backfill, shadowing, dedup, aggregates, persistence, clock |
 | `TranscriptWatcher.swift` | Claude Code transcript tail + session titles + backfill |
