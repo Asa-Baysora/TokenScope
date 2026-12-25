@@ -894,7 +894,10 @@ final class UsageStore: ObservableObject {
             .map { (model: $0.key, totals: $0.value) }
     }
 
-    func sessions(in period: StatsPeriod) -> [SessionAgg] {
+    /// Sessions in the period, biggest first. Ranked by the same token quantity
+    /// the Usage rows display (`includeCache` mirrors the chart's cache setting),
+    /// ties broken by most recent activity.
+    func sessions(in period: StatsPeriod, includeCache: Bool = true) -> [SessionAgg] {
         var by: [String: SessionAgg] = [:]
         for e in events(in: period) {
             let sessionID = e.sessionId ?? "activity"
@@ -909,7 +912,14 @@ final class UsageStore: ObservableObject {
             agg.models.insert(e.model)
             by[key] = agg
         }
-        return by.values.sorted { $0.lastActivity > $1.lastActivity }
+        func size(_ a: SessionAgg) -> Int {
+            a.totals.input + a.totals.output
+                + (includeCache ? a.totals.cacheRead + a.totals.cacheCreate : 0)
+        }
+        return by.values.sorted {
+            let (l, r) = (size($0), size($1))
+            return l == r ? $0.lastActivity > $1.lastActivity : l > r
+        }
     }
 
     /// Chart tokens for one event. Cache reads/writes are context actually
@@ -1010,16 +1020,26 @@ final class UsageStore: ObservableObject {
         return out
     }
 
+    /// AI title, then summary (unless it is Claude's "continued from a previous
+    /// conversation" boilerplate), then `<project> · <start HH:mm>` — never a
+    /// bare hex session id. `e` is the session's first event in the period, so
+    /// its timestamp is the (period-local) start time.
     private func sessionTitle(for key: String, sample e: UsageEvent) -> String {
         if e.source == .proxy { return "Ollama (direct)" }
         if e.source == .ollamaDesktop { return "Ollama Desktop" }
-        if let name = sessionNames[key] { return name }
-        if e.provider == .lmStudio { return "LM Studio · \(e.model)" }
-        if e.provider == .codex {
-            return e.projectName.map { "Codex · \($0)" } ?? "Codex session \(String(key.prefix(8)))"
+        if let name = sessionNames[key], !name.hasPrefix("This session is being continued") {
+            return name
         }
-        return "Session \(String(key.prefix(8)))"
+        if e.provider == .lmStudio { return "LM Studio · \(e.model)" }
+        let start = Self.sessionStartFmt.string(from: e.timestamp)
+        let owner = e.provider == .codex ? "Codex" : (e.projectName ?? "Session")
+        if e.provider == .codex, let project = e.projectName { return "Codex · \(project) · \(start)" }
+        return "\(owner) · \(start)"
     }
+
+    private static let sessionStartFmt: DateFormatter = {
+        let f = DateFormatter(); f.dateFormat = "HH:mm"; return f
+    }()
 
     var menuTitle: String {
         if let live = liveCalls.last, now.timeIntervalSince(live.lastUpdate) < 8 {
