@@ -153,7 +153,8 @@ reason (`MenuView(snapshotInline: true)`).
   `--snapshot`/`--menubar` paths — guard it.
 - **Verify the menu bar with `screencapture`**, not snapshots (the bar isn't in
   the popup): `screencapture -x` full screen, then crop the top-right strip.
-  `--menubar <png>` dumps the composited label offline for a quick check.
+  `--menubar <png>` dumps the composited label offline for a quick check (both gauge
+  styles, light/dark backdrops, stale rows).
   (`screencapture` needs Screen Recording permission; in headless/sandboxed
   runs it writes nothing — fall back to `--menubar`, which uses the identical
   `MenuBarRender.image` path the live bar does.)

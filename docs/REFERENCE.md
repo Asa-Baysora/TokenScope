@@ -946,6 +946,15 @@ call's output is estimated (`Totals.estimated`).
   Token count always shows if nothing else resolves, so the bar is never empty. A live
   `↓` counter replaces it while a proxied call streams. Codex gauges read whichever
   source is active (auto-prefer cookie when connected unless the user chose local).
+- **Gauge style** (`MenuBarGaugeStyle`, Settings → Menu bar shows): `dial` (default,
+  dial + brand mark + `%`) or `percent` (brand mark + severity-colored `%`, no dial; light
+  mode uses the darker `LimitColors.text` variants). The `5h`/`7d` suffix appears only
+  when the same provider shows more than once. A **stale** gauge (source error or reset
+  time passed — `LimitRailPresentation.isStale`) renders gray, evaluated when the scene
+  re-renders (no timer). The bitmap's `accessibilityDescription` and the label `Image`'s
+  `accessibilityLabel` read the values as a sentence
+  (`MenuBarRender.accessibilityLabel`). `--menubar` dumps both styles, light and dark
+  backdrops, and stale rows.
 - **The gauge** (`MenuBarGauge`): a ~250° dial (start 215°, sweep 250°), 20×15 canvas,
   neutral gray track always drawn; when connected, a filled arc + needle + hub tinted
   by the percent ramp. No fill/needle when disconnected (`fraction == nil`).
@@ -999,6 +1008,7 @@ View-bound; the rest are read directly.
 | `CollapsedSections` | String (CSV) | `""` | collapsed section ids |
 | `HiddenSections` | String (CSV) | `""` | hidden section ids |
 | `HiddenFrontPageOrigins` | String (CSV) | `""` | origins switched off for the front-page split (`Settings → Usage chart → Show on front page`); the headline total still counts every origin |
+| `MenuBarGaugeStyle` | String | `dial` | menu-bar gauge style: `dial` or `percent` |
 | `MenuBarItems` | String (CSV) | `tokens` | menu-bar gauges/count: `session,weekly,chatgptPrimary,chatgptSecondary,tokens` |
 | `SessionOriginFilter` | String | `all` | Sessions-list provider filter |
 
