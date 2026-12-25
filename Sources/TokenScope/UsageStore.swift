@@ -68,6 +68,13 @@ final class UsageStore: ObservableObject {
     let upstreamPort: UInt16
 
     private var eventIDByDedupKey: [String: UUID] = [:]
+    /// dedup key → the stored event's timestamp. A dedup replacement keeps the
+    /// first-seen timestamp (`EventReconciler.replacement`), so it never changes while
+    /// the key lives; with the (sorted) `events` array it turns "find the event for this
+    /// key" into a binary search + a scan of the equal-timestamp run (`indexOfEvent`)
+    /// instead of a linear `firstIndex` over ~17k events per live transcript line.
+    /// Written beside every `eventIDByDedupKey` write; pruned when trim folds events.
+    private var eventStampByKey: [String: Date] = [:]
     /// event id → journal key, for the persisted local events (proxy / Desktop / LM
     /// Studio) currently in `events`. Lets a shadow decision be written back.
     private var journalKeyByID: [UUID: String] = [:]
@@ -265,23 +272,20 @@ final class UsageStore: ObservableObject {
             // 2. Keys already in the store: in-place replace when incoming is stronger.
             var fresh: [UsageEvent] = []
             fresh.reserveCapacity(unique.count)
-            var indexByID: [UUID: Int]?
             for item in unique {
                 guard let existingID = self.eventIDByDedupKey[item.dedupKey] else {
                     fresh.append(item.event)
                     self.eventIDByDedupKey[item.dedupKey] = item.event.id
+                    self.eventStampByKey[item.dedupKey] = item.event.timestamp
                     continue
                 }
-                if indexByID == nil {
-                    var m: [UUID: Int] = [:]
-                    m.reserveCapacity(self.events.count)
-                    for (i, e) in self.events.enumerated() { m[e.id] = i }
-                    indexByID = m
-                }
-                guard let index = indexByID?[existingID] else {
+                // `events` is not touched between lookups except in-place replacements
+                // (same slot, same timestamp), so each lookup is a binary search.
+                guard let index = self.indexOfEvent(id: existingID, key: item.dedupKey) else {
                     // Key map points at an event that is gone (folded); treat as new.
                     fresh.append(item.event)
                     self.eventIDByDedupKey[item.dedupKey] = item.event.id
+                    self.eventStampByKey[item.dedupKey] = item.event.timestamp
                     continue
                 }
                 let existing = self.events[index]
@@ -299,6 +303,19 @@ final class UsageStore: ObservableObject {
         }
     }
 
+    /// Index of the event with `id` in `events`, or nil when it is gone (folded).
+    /// O(log n + ties) via the sorted array and the key's first-seen timestamp; a key
+    /// with no recorded stamp falls back to a linear scan (correctness first).
+    private func indexOfEvent(id: UUID, key: String) -> Int? {
+        guard let stamp = eventStampByKey[key] else { return events.firstIndex { $0.id == id } }
+        var i = EventRange.firstIndex(in: events, timestamp: { $0.timestamp }, atOrAfter: stamp)
+        while i < events.count, events[i].timestamp == stamp {
+            if events[i].id == id { return i }
+            i += 1
+        }
+        return nil
+    }
+
     private func mergeChronologically(_ incoming: [UsageEvent]) {
         guard !incoming.isEmpty else { return }
         events = EventMerge.merge(events, incoming)
@@ -309,7 +326,7 @@ final class UsageStore: ObservableObject {
             guard !self.isFolded(incoming) else { return }
             var event = incoming
             if let existingID = self.eventIDByDedupKey[dedupKey],
-               let index = self.events.firstIndex(where: { $0.id == existingID }) {
+               let index = self.indexOfEvent(id: existingID, key: dedupKey) {
                 let existing = self.events[index]
                 // Keeps the first-seen timestamp and the shadowed flag, so the slot
                 // stays in sorted position (see EventReconciler.replacement).
@@ -321,6 +338,7 @@ final class UsageStore: ObservableObject {
             } else {
                 self.appendEvent(event)
                 self.eventIDByDedupKey[dedupKey] = event.id
+                self.eventStampByKey[dedupKey] = event.timestamp
             }
             if persist { self.journalKeyByID[event.id] = dedupKey }
             self.reconcileDuplicates(around: event)
@@ -628,6 +646,7 @@ final class UsageStore: ObservableObject {
         guard r.folded > 0 else { return }
         events = w.events
         eventIDByDedupKey = w.keyIDs
+        eventStampByKey = eventStampByKey.filter { w.keyIDs[$0.key] != nil }
         history = w.history
         rootHistoryCompleteThrough = w.rootThrough
         historyCompleteThrough = w.rootThrough.values.min() ?? w.claudeThrough
@@ -776,6 +795,7 @@ final class UsageStore: ObservableObject {
         }
         events = split.live.values.sorted { $0.timestamp < $1.timestamp }
         eventIDByDedupKey = Dictionary(uniqueKeysWithValues: split.live.map { ($0.key, $0.value.id) })
+        eventStampByKey = Dictionary(uniqueKeysWithValues: split.live.map { ($0.key, $0.value.timestamp) })
         journalKeyByID = Dictionary(split.live.map { ($0.value.id, $0.key) }, uniquingKeysWith: { a, _ in a })
         var keep = split.live
         for held in pendingAged { keep[held.key] = held.event }

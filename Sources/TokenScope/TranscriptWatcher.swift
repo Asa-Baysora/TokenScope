@@ -175,13 +175,42 @@ final class TranscriptWatcher {
         }
     }
 
+    /// One incremental walker per root (`TranscriptWalk`); state lives as long as the root.
+    private var walkers: [String: TranscriptWalk] = [:]
+
+    private func walker(for root: URL) -> TranscriptWalk {
+        walkers[root.path] ?? TranscriptWalk(root: root, kind: rootKinds[root.path] ?? .extra)
+    }
+
+    /// Every transcript, from a FULL (unconditional) walk of every root; also resets
+    /// each walker's directory state. Used at bootstrap and by the backstop pass.
     private func jsonlFiles() -> [URL] {
         var out: [URL] = []
         var seen = Set<String>()
+        walkers = walkers.filter { knownRoots.contains($0.key) }
         for root in roots {
-            for u in enumerate(root) where seen.insert(u.path).inserted {  // nested roots: first root wins
-                out.append(u)
-                fileRoot[u.path] = root.path
+            var w = walker(for: root)
+            let paths = w.walk(full: true).all.sorted()
+            walkers[root.path] = w
+            for path in paths where seen.insert(path).inserted {  // nested roots: first root wins
+                out.append(URL(fileURLWithPath: path))
+                fileRoot[path] = root.path
+            }
+        }
+        return out
+    }
+
+    /// Transcripts first seen by an INCREMENTAL walk (changed directories only).
+    private func newJSONLFiles() -> [URL] {
+        var out: [URL] = []
+        walkers = walkers.filter { knownRoots.contains($0.key) }
+        for root in roots {
+            var w = walker(for: root)
+            let added = w.walk(full: false).added
+            walkers[root.path] = w
+            for path in added where fileRoot[path] == nil {   // nested roots: first root wins
+                out.append(URL(fileURLWithPath: path))
+                fileRoot[path] = root.path
             }
         }
         return out
@@ -194,12 +223,18 @@ final class TranscriptWatcher {
     // per second to ~O(1).
     private var tick = 0
     private var activePaths: Set<String> = []
-    private static let fullScanEveryTicks = 10        // full walk every ~10s
+    private static let fullScanEveryTicks = 10        // periodic discovery pass every ~10s
+    /// Unconditional full walk (every directory re-listed, every file stat'ed): at
+    /// startup (tick 0) and then every 300 ticks (~5 min). The ~10 s passes in between
+    /// only stat directories and list the ones whose mtime changed.
+    private static let fullBackstopEveryTicks = 300
     private static let hotWindow: TimeInterval = 180  // "active" = written in last 3 min
 
     private func scan() {
-        if tick % Self.fullScanEveryTicks == 0 {
+        if tick % Self.fullBackstopEveryTicks == 0 {
             fullScan()
+        } else if tick % Self.fullScanEveryTicks == 0 {
+            incrementalScan()
         } else {
             for path in activePaths { checkFile(URL(fileURLWithPath: path)) }
         }
@@ -217,6 +252,29 @@ final class TranscriptWatcher {
             if size > off { readNew(u, from: off) }
             else if size < off { offsets[u.path] = size }
             if (vals?.contentModificationDate ?? .distantPast) > hotCutoff { active.insert(u.path) }
+        }
+        activePaths = active
+    }
+
+    /// Periodic pass (~10 s): (1) incremental discovery — new files/directories appear as
+    /// a changed parent-directory mtime; (2) a raw `lstat` of EVERY known transcript for
+    /// size + mtime, so an append to a COLD file (a resumed session after >3 min idle;
+    /// appends never change the directory mtime) is read within ~10 s exactly as the old
+    /// walk did, and the hot set is recomputed from the same stat. The cost the old walk
+    /// paid was FileManager + `URL.resourceValues`, not the stat itself.
+    private func incrementalScan() {
+        refreshRoots(seed: true)
+        _ = newJSONLFiles()        // advances each walker; records `fileRoot` for new files
+        let hotCutoff = Date().addingTimeInterval(-Self.hotWindow)
+        var active: Set<String> = []
+        for root in roots {
+            for path in walkers[root.path]?.knownFiles ?? [] where fileRoot[path] == root.path {
+                guard let st = TranscriptWalk.fileStat(path) else { continue }
+                let off = offsets[path] ?? 0
+                if st.size > off { readNew(URL(fileURLWithPath: path), from: off) }
+                else if st.size < off { offsets[path] = st.size }
+                if st.mtime > hotCutoff { active.insert(path) }
+            }
         }
         activePaths = active
     }

@@ -1,7 +1,7 @@
 import Foundation
 
 /// Framework-free checks for Claude Code transcript root resolution. Run with:
-/// swiftc Sources/TokenScope/ClaudeProjectRoots.swift tools/verify-claude-roots.swift -o /tmp/tokenscope-roots-checks && /tmp/tokenscope-roots-checks
+/// swiftc Sources/TokenScope/ClaudeProjectRoots.swift Sources/TokenScope/TranscriptWalk.swift tools/verify-claude-roots.swift -o /tmp/tokenscope-roots-checks && /tmp/tokenscope-roots-checks
 @main
 struct RootChecks {
     static func expect(_ ok: Bool, _ msg: String) {
@@ -135,6 +135,45 @@ struct RootChecks {
         expect(ClaudeProjectRoots.entries(from: " /a \n") == ["/a"], "bare string, trimmed")
         expect(ClaudeProjectRoots.entries(from: ["/a", 3, "", " /b "] as [Any]) == ["/a", "/b"], "array, non-strings dropped")
         expect(ClaudeProjectRoots.entries(from: nil).isEmpty && ClaudeProjectRoots.entries(from: 5).isEmpty, "nil/other ignored")
+
+
+        // TranscriptWalk parity with the enumerator + incremental behavior.
+        for kind in [ClaudeProjectRoots.Kind.primary, .cowork] {
+            try fm.createDirectory(at: tmp.appendingPathComponent("walk-\(kind.rawValue)"), withIntermediateDirectories: true)
+            // Production roots are symlink-resolved (resolveDetailed); mirror that here.
+            let wr = tmp.appendingPathComponent("walk-\(kind.rawValue)", isDirectory: true).resolvingSymlinksInPath()
+            func touch(_ rel: String) throws {
+                let u = wr.appendingPathComponent(rel)
+                try fm.createDirectory(at: u.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try Data("x\n".utf8).write(to: u)
+            }
+            for f in ["p1/a.jsonl", "p1/s1/subagents/agent-1.jsonl", "p1/audit.jsonl", "p1/.hidden.jsonl", "p1/notes.txt",
+                      "p2/node_modules/pkg/x.jsonl", ".claude/projects/q/c.jsonl", ".git/x.jsonl", "p3/.cache/y.jsonl"] { try touch(f) }
+            try fm.createSymbolicLink(at: wr.appendingPathComponent("p1/link.jsonl"), withDestinationURL: wr.appendingPathComponent("p1/a.jsonl"))
+            // FileManager's enumerator drops a leading /private from /private/var temp paths; real roots
+            // (under $HOME) are unaffected, so compare modulo that prefix.
+            func norm(_ paths: [String]) -> Set<String> { Set(paths.map { $0.hasPrefix("/private/var") ? String($0.dropFirst(8)) : $0 }) }
+            let want = norm(ClaudeProjectRoots.enumerateTranscripts(root: wr, kind: kind).map(\.path))
+            var w = TranscriptWalk(root: wr, kind: kind)
+            let first = w.walk(full: false)   // first visit lists everything
+            expect(norm(first.added) == want, "walk(\(kind)) first pass == enumerator: \(norm(first.added).symmetricDifference(want))")
+            expect(norm(w.walk(full: true).all) == want, "walk(\(kind)) full pass == enumerator")
+            let idle = w.walk(full: false)
+            expect(idle.added.isEmpty && idle.dirsListed == 0 && idle.dirsStatted > 0, "idle pass lists nothing (stat'ed \(idle.dirsStatted))")
+            try touch("p1/s1/subagents/agent-2.jsonl")       // deep new file: only its own dir's mtime changes
+            let deep = w.walk(full: false)
+            expect(deep.added == [wr.path + "/p1/s1/subagents/agent-2.jsonl"] && deep.dirsListed == 1, "deep new file found by listing 1 dir (listed \(deep.dirsListed))")
+            try touch("p4/new/n.jsonl")                      // new directory tree
+            expect(w.walk(full: false).added == [wr.path + "/p4/new/n.jsonl"], "new directory tree found")
+            try fm.removeItem(at: wr.appendingPathComponent("p1/a.jsonl"))
+            _ = w.walk(full: false)
+            expect(!Set(w.walk(full: true).all).contains(wr.path + "/p1/a.jsonl"), "deleted file forgotten")
+            try fm.removeItem(at: wr.appendingPathComponent("p4"))
+            _ = w.walk(full: false)
+            expect(!Set(w.walk(full: true).all).contains(wr.path + "/p4/new/n.jsonl"), "deleted directory forgotten")
+            let after = norm(ClaudeProjectRoots.enumerateTranscripts(root: wr, kind: kind).map(\.path))
+            expect(norm(w.walk(full: true).all) == after, "walk(\(kind)) still equals enumerator after mutations")
+        }
 
         print("claude-roots checks passed")
     }

@@ -51,6 +51,27 @@ final class LimitsManager: ObservableObject {
     }
     private var lastLoggedError: String?
 
+    // MARK: - Pace (in memory only; appended when a poll returns, computed on demand)
+
+    private var sampleRings: [String: LimitSampleRing] = [:]
+
+    private func recordSamples(_ ws: [LimitWindow], at now: Date) {
+        for w in ws {
+            var ring = sampleRings[w.id] ?? LimitSampleRing()
+            ring.append(LimitSample(at: now, utilization: w.utilization, resetsAt: w.resetsAt))
+            sampleRings[w.id] = ring
+        }
+    }
+
+    /// Burn-rate projection for one window (`"five_hour"`, `"seven_day"`, …), nil when
+    /// there is no honest projection (see `LimitPace.project`). Not published: call it
+    /// from the view body; it is O(≤360).
+    func pace(for windowID: String) -> LimitPace? {
+        guard let ring = sampleRings[windowID] else { return nil }
+        return LimitPace.project(samples: ring.samples,
+                                 resetsAt: windows.first { $0.id == windowID }?.resetsAt)
+    }
+
     private func percent(_ id: String) -> Int? {
         windows.first(where: { $0.id == id }).map { Int($0.utilization.rounded()) }
     }
@@ -97,6 +118,7 @@ final class LimitsManager: ObservableObject {
         UserDefaults.standard.removeObject(forKey: Self.cookieKey)
         connected = false
         windows = []
+        sampleRings = [:]
         errorMessage = nil
     }
 
@@ -204,6 +226,7 @@ final class LimitsManager: ObservableObject {
         // Publish only on change. `lastUpdated` moves only when the payload changed,
         // on the first fetch, or on recovery after a failure — not on every
         // identical poll (nothing in the UI shows it; assigning it re-ran the scene).
+        recordSamples(ws, at: Date())   // one sample per window per successful poll; no timers
         let recovered = scheduler.succeeded()
         let changed = !LimitWindow.displayEqual(windows, ws)
         if changed { windows = ws }

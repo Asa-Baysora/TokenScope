@@ -12,7 +12,26 @@ enum UsageOrigin: String, CaseIterable, Codable {
     /// Claude Code can be configured to talk to Ollama. In that case its
     /// transcript is still the durable source, but the tokens belong to Ollama.
     static func classifyClaudeCode(model: String) -> UsageOrigin {
-        model.lowercased().hasPrefix("claude") ? .claudeCode : .ollama
+        isClaudeModelID(model) ? .claudeCode : .ollama
+    }
+
+    /// True for a Claude model id: bare (`claude-opus-5-5`) or the Bedrock /
+    /// gateway forms `anthropic.claude-…`, `<region>.anthropic.claude-…` (e.g.
+    /// `us.anthropic.claude-…`) and `anthropic/claude-…`. Deliberately NOT a
+    /// substring match: a local model named e.g. `my-claude-clone` stays Ollama.
+    static func isClaudeModelID(_ model: String) -> Bool {
+        var m = Substring(model.lowercased())
+        if m.hasPrefix("claude") { return true }
+        // Optional Bedrock cross-region prefix: a short alphabetic token + ".".
+        if let dot = m.firstIndex(of: "."), m[m.startIndex..<dot].count <= 6,
+           m[m.startIndex..<dot].allSatisfy({ $0.isLetter }),
+           m[m.index(after: dot)...].hasPrefix("anthropic.") {
+            m = m[m.index(after: dot)...]
+        }
+        for prefix in ["anthropic.", "anthropic/"] where m.hasPrefix(prefix) {
+            return m.dropFirst(prefix.count).hasPrefix("claude")
+        }
+        return false
     }
 
     var displayName: String {
@@ -111,6 +130,62 @@ struct UsageEvent: Identifiable, Codable, Equatable {
     // A proxy observation that was also recorded by a Claude Code transcript;
     // kept for the call log but excluded from totals.
     var shadowed = false
+    /// Claude Code only (decode defaults keep older journals loading): the call was
+    /// made by a subagent (`isSidechain` / `agentId` / a `subagents/` transcript).
+    let isSubagent: Bool
+    /// Claude Code `attributionAgent` (the agent definition that made the call), interned.
+    let agentType: String?
+    /// Git branch recorded on the transcript line, interned.
+    let gitBranch: String?
+    /// Subset of `cacheCreationTokens` written with the 1-hour TTL; the 5-minute
+    /// share is `cacheCreationTokens - cacheCreation1hTokens`.
+    let cacheCreation1hTokens: Int
+
+    private enum CodingKeys: String, CodingKey {
+        case id, timestamp, startedAt, provider, source, model, sessionId, projectName
+        case inputTokens, outputTokens, cacheReadTokens, cacheCreationTokens, reasoningTokens
+        case tokenAccuracy, operation, status, executionLocation, endpoint, requestId
+        case httpStatus, finishReason, errorCategory, durationSeconds, loadDurationSeconds
+        case promptEvalDurationSeconds, evalDurationSeconds, timeToFirstTokenSeconds
+        case tokensPerSecond, shadowed, isSubagent, agentType, gitBranch, cacheCreation1hTokens
+    }
+
+    init(from d: Decoder) throws {
+        let c = try d.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        timestamp = try c.decode(Date.self, forKey: .timestamp)
+        startedAt = try c.decodeIfPresent(Date.self, forKey: .startedAt)
+        provider = try c.decode(UsageOrigin.self, forKey: .provider)
+        source = try c.decode(EventSource.self, forKey: .source)
+        model = try c.decode(String.self, forKey: .model)
+        sessionId = try c.decodeIfPresent(String.self, forKey: .sessionId)
+        projectName = try c.decodeIfPresent(String.self, forKey: .projectName)
+        inputTokens = try c.decode(Int.self, forKey: .inputTokens)
+        outputTokens = try c.decode(Int.self, forKey: .outputTokens)
+        cacheReadTokens = try c.decode(Int.self, forKey: .cacheReadTokens)
+        cacheCreationTokens = try c.decode(Int.self, forKey: .cacheCreationTokens)
+        reasoningTokens = try c.decode(Int.self, forKey: .reasoningTokens)
+        tokenAccuracy = try c.decode(MetricAccuracy.self, forKey: .tokenAccuracy)
+        operation = try c.decode(InferenceOperation.self, forKey: .operation)
+        status = try c.decode(CallStatus.self, forKey: .status)
+        executionLocation = try c.decode(ExecutionLocation.self, forKey: .executionLocation)
+        endpoint = try c.decodeIfPresent(String.self, forKey: .endpoint)
+        requestId = try c.decodeIfPresent(String.self, forKey: .requestId)
+        httpStatus = try c.decodeIfPresent(Int.self, forKey: .httpStatus)
+        finishReason = try c.decodeIfPresent(String.self, forKey: .finishReason)
+        errorCategory = try c.decodeIfPresent(String.self, forKey: .errorCategory)
+        durationSeconds = try c.decodeIfPresent(Double.self, forKey: .durationSeconds)
+        loadDurationSeconds = try c.decodeIfPresent(Double.self, forKey: .loadDurationSeconds)
+        promptEvalDurationSeconds = try c.decodeIfPresent(Double.self, forKey: .promptEvalDurationSeconds)
+        evalDurationSeconds = try c.decodeIfPresent(Double.self, forKey: .evalDurationSeconds)
+        timeToFirstTokenSeconds = try c.decodeIfPresent(Double.self, forKey: .timeToFirstTokenSeconds)
+        tokensPerSecond = try c.decodeIfPresent(Double.self, forKey: .tokensPerSecond)
+        shadowed = try c.decodeIfPresent(Bool.self, forKey: .shadowed) ?? false
+        isSubagent = try c.decodeIfPresent(Bool.self, forKey: .isSubagent) ?? false
+        agentType = try c.decodeIfPresent(String.self, forKey: .agentType)
+        gitBranch = try c.decodeIfPresent(String.self, forKey: .gitBranch)
+        cacheCreation1hTokens = try c.decodeIfPresent(Int.self, forKey: .cacheCreation1hTokens) ?? 0
+    }
 
     init(
         id: UUID = UUID(),
@@ -141,8 +216,16 @@ struct UsageEvent: Identifiable, Codable, Equatable {
         evalDurationSeconds: Double? = nil,
         timeToFirstTokenSeconds: Double? = nil,
         tokensPerSecond: Double? = nil,
-        shadowed: Bool = false
+        shadowed: Bool = false,
+        isSubagent: Bool = false,
+        agentType: String? = nil,
+        gitBranch: String? = nil,
+        cacheCreation1hTokens: Int = 0
     ) {
+        self.isSubagent = isSubagent
+        self.agentType = agentType
+        self.gitBranch = gitBranch
+        self.cacheCreation1hTokens = cacheCreation1hTokens
         self.id = id
         self.timestamp = timestamp
         self.startedAt = startedAt

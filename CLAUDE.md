@@ -27,14 +27,15 @@ swift build -c release                       # compile
 ./build-app.sh                               # build TokenScope.app (bundle + icon)
 
 # Pure regression suites (framework-free so CommandLineTools-only Macs work):
-swiftc Sources/TokenScope/Models.swift Sources/TokenScope/LimitRailPresentation.swift Sources/TokenScope/EventReconciler.swift Sources/TokenScope/PerformanceAggregator.swift Sources/TokenScope/ProcessReaper.swift Sources/TokenScope/Fmt.swift Sources/TokenScope/PollSupport.swift tools/verify-models.swift -o /tmp/tokenscope-model-checks && /tmp/tokenscope-model-checks
+swiftc Sources/TokenScope/Models.swift Sources/TokenScope/LimitRailPresentation.swift Sources/TokenScope/EventReconciler.swift Sources/TokenScope/PerformanceAggregator.swift Sources/TokenScope/ProcessReaper.swift Sources/TokenScope/Fmt.swift Sources/TokenScope/PollSupport.swift Sources/TokenScope/LimitPace.swift tools/verify-models.swift -o /tmp/tokenscope-model-checks && /tmp/tokenscope-model-checks
 swiftc Sources/TokenScope/Models.swift Sources/TokenScope/HTTPRequestScanner.swift Sources/TokenScope/HTTPIdentityEncodingRewriter.swift Sources/TokenScope/HTTPResponseFramer.swift Sources/TokenScope/ResponseScanner.swift tools/verify-protocols.swift -o /tmp/tokenscope-protocol-checks && /tmp/tokenscope-protocol-checks
 swiftc Sources/TokenScope/Models.swift Sources/TokenScope/LMStudioEventParser.swift tools/verify-lmstudio.swift -o /tmp/tokenscope-lmstudio-checks && /tmp/tokenscope-lmstudio-checks
-swiftc Sources/TokenScope/ClaudeProjectRoots.swift tools/verify-claude-roots.swift -o /tmp/tokenscope-roots-checks && /tmp/tokenscope-roots-checks
+swiftc Sources/TokenScope/ClaudeProjectRoots.swift Sources/TokenScope/TranscriptWalk.swift tools/verify-claude-roots.swift -o /tmp/tokenscope-roots-checks && /tmp/tokenscope-roots-checks
 swiftc Sources/TokenScope/Models.swift Sources/TokenScope/CodexHistory.swift tools/verify-codex.swift -o /tmp/tokenscope-codex-checks && /tmp/tokenscope-codex-checks
-swiftc Sources/TokenScope/Models.swift Sources/TokenScope/EventReconciler.swift Sources/TokenScope/ClaudeTranscriptParser.swift Sources/TokenScope/TranscriptIO.swift Sources/TokenScope/HistoryFold.swift Sources/TokenScope/CodexHistory.swift tools/verify-transcript.swift -o /tmp/tokenscope-transcript-checks && /tmp/tokenscope-transcript-checks
+swiftc Sources/TokenScope/Models.swift Sources/TokenScope/EventReconciler.swift Sources/TokenScope/ClaudeTranscriptParser.swift Sources/TokenScope/ProjectResolver.swift Sources/TokenScope/TranscriptIO.swift Sources/TokenScope/HistoryFold.swift Sources/TokenScope/CodexHistory.swift tools/verify-transcript.swift -o /tmp/tokenscope-transcript-checks && /tmp/tokenscope-transcript-checks
+swiftc Sources/TokenScope/Models.swift Sources/TokenScope/ClaudeTranscriptParser.swift Sources/TokenScope/ProjectResolver.swift Sources/TokenScope/Pricing.swift tools/verify-pricing.swift -o /tmp/tokenscope-pricing-checks && /tmp/tokenscope-pricing-checks   # list prices, TTL split, Haiku tier, unpriced cases
 swiftc Sources/TokenScope/Models.swift Sources/TokenScope/CodexHistory.swift Sources/TokenScope/HistoryFold.swift tools/verify-window.swift -o /tmp/tokenscope-window-checks && /tmp/tokenscope-window-checks
-swiftc Sources/TokenScope/{Models,Fmt,PollSupport,TranscriptIO,HistoryFold,CodexHistory,EventReconciler,UsageStore,ResponseScanner,HTTPResponseFramer,HTTPRequestScanner,HTTPIdentityEncodingRewriter,TranscriptWatcher,ClaudeProjectRoots,ClaudeTranscriptParser}.swift tools/verify-store.swift -o /tmp/tokenscope-store-checks && /tmp/tokenscope-store-checks   # real UsageStore on a scratch TOKENSCOPE_SUPPORT_DIR
+swiftc Sources/TokenScope/{Models,Fmt,PollSupport,TranscriptIO,HistoryFold,CodexHistory,EventReconciler,UsageStore,ResponseScanner,HTTPResponseFramer,HTTPRequestScanner,HTTPIdentityEncodingRewriter,TranscriptWatcher,TranscriptWalk,ClaudeProjectRoots,ClaudeTranscriptParser,ProjectResolver,Pricing,UsageBreakdown,UsageStoreInsights}.swift tools/verify-store.swift -o /tmp/tokenscope-store-checks && /tmp/tokenscope-store-checks   # real UsageStore on a scratch TOKENSCOPE_SUPPORT_DIR
 swiftc Sources/TokenScope/PollSupport.swift tools/verify-lightness.swift -o /tmp/tokenscope-lightness-checks && /tmp/tokenscope-lightness-checks   # backoff, publish-on-change, today binary search, log rotation
 # read-only corpus sanity: /tmp/tokenscope-transcript-checks --corpus ~/.claude/projects/<project-dir>
 
@@ -95,9 +96,11 @@ reason (`MenuView(snapshotInline: true)`).
   copy `shadowed`. Startup: `replayFinished` re-reconciles persisted proxy
   events; shadow decisions on journaled events are persisted (tombstone lines) so a
   restart cannot resurrect them. Totals exclude shadowed events; don't count them anywhere else.
-- **Claude transcript accuracy** (`ClaudeTranscriptParser.swift`). ~half of messages
-  (those ending in `tool_use`) never get a `stop_reason`, so every line keeps the
-  `message_start` output snapshot (1–10 tokens). One content block per line: chars are
+- **Claude transcript accuracy** (`ClaudeTranscriptParser.swift`). A message with no
+  `stop_reason` (6 of 17,105) keeps the `message_start` output snapshot (1–10 tokens) on
+  every line; for every provider such a line is `.estimated` + `.running`, and a finalized
+  line outranks it in `EventReconciler` before token sums. `thinking_tokens` →
+  `reasoningTokens` (subset of output). `projectName` comes from `ProjectResolver`. One content block per line: chars are
   accumulated per `message.id:requestId`, output = max(observed, ceil(chars/4)),
   `tokenAccuracy = .estimated`; a finalized line is `.exact` and always beats it in
   `EventReconciler`. `usage.iterations[]` entries with type ≠ "message" (advisor
@@ -127,7 +130,8 @@ reason (`MenuView(snapshotInline: true)`).
   stay scannable. Request and response transport use bounded HTTP/1.1 framing
   (Content-Length, chunked, keep-alive, close-delimited); NDJSON/SSE body records
   are parsed only after transfer framing is removed.
-- Claude Code transcript classification is `model.hasPrefix("claude")` →
+- Claude Code transcript classification is `UsageOrigin.isClaudeModelID` (`claude…`,
+  `anthropic.claude…`, `<region>.anthropic.claude…`, `anthropic/claude…`) →
   `claudeCode`, else `ollama`; Codex comes only from its explicit local watcher.
   Transcript `model == "<synthetic>"` lines are skipped.
 - **Session names** come from Claude Code's `{"type":"ai-title","aiTitle":…}`
@@ -201,8 +205,10 @@ memory is framework baseline and not cheaply reducible without leaving SwiftUI.
 
 Idle CPU must stay near zero. Measured regressions that were fixed; don't undo:
 - **TranscriptWatcher** stats only recently-modified ("hot") files each second
-  and does a full directory walk every 10th tick — NOT a full stat of all ~300
-  files every second (that alone was ~3–20% idle CPU).
+  and runs a cheap discovery pass every 10th tick (`TranscriptWalk`: lstat each directory,
+  list only those whose mtime changed, raw-lstat every known file for cold appends;
+  unconditional full walk at startup and every 300 ticks) — NOT a full stat of every file every second (that alone was ~3–20%
+  idle CPU; the old per-10 s enumerator walk was ~0.11–0.13 s CPU over ~2,000 files; the new pass is ~0.005 s).
 - **UsageStore's clock timer runs only while calls are live** (`startTickingIfNeeded`),
   stopping itself when `liveCalls` empties — no idle wakeups recomputing the label.
 - **FileLog holds one file handle open** and does NOT log per-event (per-event at

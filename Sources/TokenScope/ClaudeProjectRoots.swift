@@ -43,8 +43,10 @@ enum ClaudeProjectRoots {
     /// parser's `id:requestId` dedup key would not match) and include streaming
     /// partials. The watcher must skip them.
     static func isIgnoredTranscript(_ url: URL) -> Bool {
-        url.lastPathComponent == "audit.jsonl"
+        isIgnoredTranscriptName(url.lastPathComponent)
     }
+
+    static func isIgnoredTranscriptName(_ name: String) -> Bool { name == "audit.jsonl" }
 
     /// Hidden directories the enumerator may descend into, per root kind. Cowork
     /// keeps its Claude Code transcripts under

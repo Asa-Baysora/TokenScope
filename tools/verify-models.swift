@@ -309,6 +309,55 @@ struct ModelChecks {
             try expect(Fmt.compact(value) == expected, "compact(\(value)) == \(expected), got \(Fmt.compact(value))")
         }
 
+
+        // LimitPace: slope + projection from a ring of poll samples.
+        do {
+            let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+            let reset = t0.addingTimeInterval(5 * 3600)
+            func s(_ min: Double, _ u: Double, _ r: Date? = reset) -> LimitSample {
+                LimitSample(at: t0.addingTimeInterval(min * 60), utilization: u, resetsAt: r)
+            }
+            // 40 pts/hour for 40 min (a poll every 4 min): 100% is 60 - ... min after the last sample.
+            let linear = (0...10).map { s(Double($0) * 4, 10 + Double($0) * 4 * 40 / 60) }
+            let p = LimitPace.project(samples: linear, resetsAt: reset)
+            try expect(p != nil && close(p!.slopePerHour, 40, tolerance: 1e-6), "linear slope 40 pts/h")
+            let want = linear.last!.at.addingTimeInterval((100 - linear.last!.utilization) / 40 * 3600)
+            try expect(p != nil && abs(p!.projectedFullAt.timeIntervalSince(want)) < 1, "projected full time")
+            try expect(p?.reachesBeforeReset == true, "projection before reset flagged")
+            try expect(LimitPace.project(samples: linear, resetsAt: t0.addingTimeInterval(60))?.reachesBeforeReset == false,
+                       "projection after the reset is flagged as not binding")
+            try expect(LimitPace.project(samples: linear, resetsAt: nil)?.reachesBeforeReset == nil, "unknown reset -> nil flag")
+            // order independence, and only the last hour counts.
+            try expect(LimitPace.project(samples: linear.reversed(), resetsAt: reset) == p, "sample order does not matter")
+            let old = [s(-300, 90), s(-280, 90.5)] + linear.map { LimitSample(at: $0.at, utilization: $0.utilization, resetsAt: reset) }
+            try expect(close(LimitPace.project(samples: old, resetsAt: reset)?.slopePerHour, 40, tolerance: 1e-6),
+                       "samples older than the lookback are ignored (even a stale, higher reading)")
+            // nil cases
+            try expect(LimitPace.project(samples: [], resetsAt: reset) == nil, "no samples -> nil")
+            try expect(LimitPace.project(samples: Array(linear.prefix(2)), resetsAt: reset) == nil, "too few samples -> nil")
+            try expect(LimitPace.project(samples: [s(0, 10), s(5, 11), s(10, 12)], resetsAt: reset) == nil, "span under 30 min -> nil")
+            try expect(LimitPace.project(samples: (0...8).map { s(Double($0) * 5, 50) }, resetsAt: reset) == nil, "flat -> nil")
+            try expect(LimitPace.project(samples: (0...8).map { s(Double($0) * 5, 50 - Double($0) * 0.4) }, resetsAt: reset) == nil, "falling slowly -> nil")
+            let spanning = (0...8).map { s(Double($0) * 5, 10 + Double($0) * 3, $0 < 5 ? reset : reset.addingTimeInterval(5 * 3600)) }
+            try expect(LimitPace.project(samples: spanning, resetsAt: reset) == nil, "samples spanning a resetsAt change -> nil")
+            let dropped = (0...8).map { s(Double($0) * 5, $0 < 5 ? 80 + Double($0) : 2 + Double($0)) }
+            try expect(LimitPace.project(samples: dropped, resetsAt: reset) == nil, "samples spanning a utilization drop -> nil")
+            // already at/over 100: projection is the last sample time
+            let full = (0...8).map { s(Double($0) * 5, 96 + Double($0) * 0.6) }
+            try expect(full.last!.utilization >= 100 && LimitPace.project(samples: full, resetsAt: reset)?.projectedFullAt == full.last!.at,
+                       "at/over 100 projects to the last sample")
+            // Ring: bounded, and a reset starts a fresh history.
+            var ring = LimitSampleRing()
+            for i in 0..<(LimitSampleRing.maxSamples + 40) { ring.append(s(Double(i), Double(i % 50) * 0.1)) }
+            try expect(ring.samples.count <= LimitSampleRing.maxSamples, "ring bounded at 360 (got \(ring.samples.count))")
+            var rr = LimitSampleRing()
+            rr.append(s(0, 40)); rr.append(s(1, 41)); rr.append(s(2, 3, reset.addingTimeInterval(5 * 3600)))
+            try expect(rr.samples.count == 1 && rr.samples[0].utilization == 3, "a reset (new resetsAt / drop) clears the ring")
+            var jitter = LimitSampleRing()
+            jitter.append(s(0, 40)); jitter.append(s(1, 41, reset.addingTimeInterval(0.4)))
+            try expect(jitter.samples.count == 2, "resetsAt jitter under a minute is not a reset")
+        }
+
         print("model checks passed")
     }
 

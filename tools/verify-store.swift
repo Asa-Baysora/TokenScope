@@ -306,6 +306,48 @@ struct StoreChecks {
             }
             check(r.eventsAreSorted, "randomised single+batch ingest/replace keeps events sorted")
             check(Set(r.events.map(\.id)).count == r.events.count, "no duplicate event ids after replacements")
+
+            // Dedup index vs a reference model: many events share a timestamp (ties), keys repeat
+            // across single + batch paths, and the store must end up with exactly the event the
+            // plain EventReconciler fold (first-seen timestamp, strongest observation) predicts.
+            wipe()
+            let d = UsageStore()
+            var model: [String: UsageEvent] = [:]
+            let tbase = cutoff.addingTimeInterval(7200)
+            for round in 0..<60 {
+                var batch: [(event: UsageEvent, dedupKey: String)] = []
+                for _ in 0..<Int.random(in: 1...30, using: &rng) {
+                    let key = "d\(Int.random(in: 0..<40, using: &rng))"
+                    let ts = tbase.addingTimeInterval(Double(Int.random(in: 0..<4, using: &rng)) * 60)   // only 4 distinct stamps
+                    let ev = claude(ts, out: Int.random(in: 1...300, using: &rng),
+                                    accuracy: Bool.random(using: &rng) ? .exact : .estimated)
+                    if let have = model[key] { model[key] = EventReconciler.replacement(existing: have, incoming: ev) ?? have }
+                    else { model[key] = ev }
+                    batch.append((ev, key))
+                    if round % 2 == 0 { d.addTranscriptEvent(ev, dedupKey: key) }
+                }
+                if round % 2 == 1 { d.ingest(batch: batch) }
+                pump()
+            }
+            check(d.events.count == model.count, "dedup index: one stored event per key (\(d.events.count) vs \(model.count))")
+            let want = model.values.map { "\($0.timestamp.timeIntervalSince1970):\($0.outputTokens):\($0.tokenAccuracy)" }.sorted()
+            let got = d.events.map { "\($0.timestamp.timeIntervalSince1970):\($0.outputTokens):\($0.tokenAccuracy)" }.sorted()
+            check(want == got, "dedup index: stored events equal the reconciler-fold reference model")
+            check(d.eventsAreSorted, "dedup index: sorted after tie-heavy stress")
+
+            // Fold interplay: an aged-out event folds on trim; replaying its key later never resurrects it.
+            wipe()
+            let f = UsageStore()
+            let old = cutoff.addingTimeInterval(-3 * 86400)
+            f.addTranscriptEvent(claude(old, out: 9), dedupKey: "old")
+            f.addTranscriptEvent(claude(tbase, out: 5), dedupKey: "fresh")
+            pump()
+            check(f.events.count == 1 && f.events[0].outputTokens == 5, "dedup index: aged event folded out of the window")
+            f.addTranscriptEvent(claude(old, out: 99), dedupKey: "old")
+            f.ingest(batch: [(claude(old, out: 99), "old"), (claude(tbase.addingTimeInterval(1), out: 50), "fresh")])
+            pump()
+            check(f.events.count == 1 && f.events[0].outputTokens == 50 && f.events[0].timestamp == tbase,
+                  "dedup index: folded key not resurrected; surviving key still replaces in place")
         }
 
 
@@ -381,6 +423,129 @@ struct StoreChecks {
                   "route: event above the root's watermark backfills")
             check(HistoryFold.route(t, cutoff: cutoff, backfilling: true, backfillFrom: noon(cutoff, -10), watermark: noon(cutoff, -10)) == .drop,
                   "route: the same event below another root's watermark drops")
+        }
+
+        // 7. A COLD file (not written for >3 min at launch) that is appended later is read by the next ~10 s
+        //    discovery pass, not only by the 5-minute backstop (appends don't change the directory mtime).
+        do {
+            wipe()
+            let root = dir.appendingPathComponent("coldroot/projects", isDirectory: true)
+            let file = root.appendingPathComponent("p/cold.jsonl")
+            let t0 = now.addingTimeInterval(-3600)
+            writeTranscript(file, [("cold1", t0, 11)], mtime: now.addingTimeInterval(-1800))
+            let (s7, w7) = launch(roots: [(root, .primary)])
+            check(s7.events.count == 1, "cold append: initial replay read the first line (\(s7.events.count))")
+            let extra = dir.appendingPathComponent("coldextra.jsonl")
+            writeTranscript(extra, [("cold2", t0.addingTimeInterval(60), 22)], mtime: now)
+            let fh = try! FileHandle(forWritingTo: file)
+            fh.seekToEndOfFile(); fh.write(try! Data(contentsOf: extra)); try! fh.close()
+            let until = Date().addingTimeInterval(45)
+            while s7.events.count < 2 && Date() < until { RunLoop.main.run(until: Date().addingTimeInterval(0.25)) }
+            check(s7.events.count == 2 && s7.events.contains { $0.outputTokens == 22 },
+                  "cold append picked up by the periodic pass within 45 s (events: \(s7.events.count))")
+            w7.stop()
+        }
+
+        // 6. On-demand insights (UsageStoreInsights): breakdown, delegation, projects, active sessions,
+        //    previous period, advisor. Exact arithmetic on hand-built events (scratch support dir).
+        do {
+            wipe()
+            let store = UsageStore()
+            let nowI = Date()
+            let tI = cal.startOfDay(for: nowI)
+            func ce(_ t: Date, _ model: String, sub: Bool = false, project: String? = "RepoA", branch: String? = "main",
+                    input: Int = 0, output: Int = 0, cr: Int = 0, cw: Int = 0, h1: Int = 0, reasoning: Int = 0,
+                    session: String = "sA", provider: UsageOrigin = .claudeCode) -> UsageEvent {
+                UsageEvent(timestamp: t, provider: provider, source: .transcript, model: model, sessionId: session,
+                           projectName: project, inputTokens: input, outputTokens: output, cacheReadTokens: cr,
+                           cacheCreationTokens: cw, reasoningTokens: reasoning, tokenAccuracy: .exact,
+                           isSubagent: sub, gitBranch: branch, cacheCreation1hTokens: h1)
+            }
+            let t1 = tI.addingTimeInterval(1)
+            var n = 0
+            func add(_ e: UsageEvent) { n += 1; store.addTranscriptEvent(e, dedupKey: "ins\(n)"); pump() }
+            // main thread: 2 opus-5-5 calls; subagents: 1 opus-5-5, 1 haiku-5-5, 1 unpriced model; 1 ollama; 1 advisor
+            add(ce(t1, "claude-opus-5-5", input: 1_000, output: 2_000, cr: 100_000, cw: 10_000, h1: 4_000, reasoning: 500))
+            add(ce(t1.addingTimeInterval(1), "claude-opus-5-5", branch: "feat/x", input: 500, output: 1_000))
+            add(ce(t1.addingTimeInterval(2), "claude-opus-5-5", sub: true, project: "RepoB", input: 100, output: 400, session: "sB"))
+            add(ce(t1.addingTimeInterval(3), "claude-haiku-5-5", sub: true, project: "RepoB", input: 2_000, output: 1_000, cr: 5_000, session: "sB"))
+            add(ce(t1.addingTimeInterval(4), "claude-opus-5-6", sub: true, project: "RepoB", input: 700, output: 300, session: "sB"))
+            add(ce(t1.addingTimeInterval(5), "qwen3:8b", project: nil, input: 900, output: 90, session: "sO", provider: .ollama))
+            add(ce(t1.addingTimeInterval(6), "claude-opus-5-5 (advisor)", input: 10_000, output: 1_500, cr: 20_000, cw: 30_000, session: "sA"))
+            add(ce(t1.addingTimeInterval(7), "claude-sonnet-5-5 (advisor)", input: 4_000, output: 500, session: "sA"))
+
+            // breakdown
+            let b = store.breakdown(in: .today)
+            check(b.calls == 8 && b.freshInput == 1_000 + 500 + 100 + 2_000 + 700 + 900 + 10_000 + 4_000, "breakdown: calls/fresh input (\(b.calls), \(b.freshInput))")
+            check(b.cacheWrite1h == 4_000 && b.cacheWrite5m == 6_000 + 30_000 && b.cacheRead == 125_000 && b.reasoning == 500,
+                  "breakdown: cache write split 5m/1h, cache read, reasoning (\(b.cacheWrite5m)/\(b.cacheWrite1h))")
+            check(b.output == 2_000 + 1_000 + 400 + 1_000 + 300 + 90 + 1_500 + 500, "breakdown: output excludes nothing, reasoning not added")
+            let opus1 = (1_000.0 * 4 + 2_000 * 20 + 100_000 * 0.20 + 6_000 * 5 + 4_000 * 8) / 1e6
+            let opus2 = (500.0 * 4 + 1_000 * 20) / 1e6
+            let opus3 = (100.0 * 4 + 400 * 20) / 1e6
+            let haiku = (2_000.0 * 0.10 + 1_000 * 0.50 + 5_000 * 0.01) / 1e6
+            let advO = (10_000.0 * 4 + 1_500 * 20 + 20_000 * 0.20 + 30_000 * 5) / 1e6
+            let advS = (4_000.0 * 2 + 500 * 10) / 1e6
+            check(abs(b.costUSD - (opus1 + opus2 + opus3 + haiku + advO + advS)) < 1e-9, "breakdown: cost sums priced calls only (\(b.costUSD))")
+            check(b.unpricedCalls == 1, "breakdown: only the unknown Claude model is unpriced; ollama is free, not unpriced (\(b.unpricedCalls))")
+            check(store.breakdown(in: .today, provider: .ollama).calls == 1 && store.breakdown(in: .today, provider: .ollama).costUSD == 0
+                  && store.breakdown(in: .today, provider: .ollama).unpricedCalls == 0, "breakdown: provider filter, local model costs $0")
+
+            // delegation
+            let d = store.delegation(in: .today)
+            check(d.main.calls == 4 && d.subagent.calls == 3, "delegation: main 4 (2 calls + 2 advisor) / subagent 3 (\(d.main.calls)/\(d.subagent.calls))")
+            check(d.mainModel == "claude-opus-5-5", "delegation: main model is the most-used main-thread model (\(d.mainModel ?? "nil"))")
+            check(d.byModel.first { $0.model == "claude-haiku-5-5" }?.subagent.calls == 1
+                  && d.byModel.first { $0.model == "claude-opus-5-5" }?.main.calls == 2, "delegation: by-model split")
+            let cf = (100.0 * 4 + 400 * 20) / 1e6 + (2_000.0 * 4 + 1_000 * 20 + 5_000 * 0.20) / 1e6 + (700.0 * 4 + 300 * 20) / 1e6
+            check(d.estimatedSubagentCostAtMainModelRates != nil && abs(d.estimatedSubagentCostAtMainModelRates! - cf) < 1e-9,
+                  "delegation: counterfactual = subagent tokens at the main model's rates (\(String(describing: d.estimatedSubagentCostAtMainModelRates)) vs \(cf))")
+            check(d.subagent.unpricedCalls == 1, "delegation: unpriced subagent call surfaced")
+
+            // projects
+            let ps = store.projects(in: .today)
+            let a = ps.first { $0.project == "RepoA" }, bb = ps.first { $0.project == "RepoB" }
+            check(a?.usage.calls == 4 && bb?.usage.calls == 3 && ps.contains { $0.project == UsageStore.noProjectLabel },
+                  "projects: per resolved project + (no project) bucket")
+            check(Set(a?.branches.map(\.branch) ?? []) == ["main", "feat/x"] && a?.branches.first { $0.branch == "feat/x" }?.usage.calls == 1,
+                  "projects: per-branch breakdown")
+            check(abs((bb?.usage.costUSD ?? -1) - (opus3 + haiku)) < 1e-9, "projects: cost per project")
+            check(ps.first?.project == "RepoA", "projects: sorted by cost, descending")
+
+            // active sessions
+            let act = store.activeSessions(since: t1.addingTimeInterval(-1))
+            check(Set(act.map(\.sessionId)) == ["sA", "sB", "sO"], "active: every session with an event since the cutoff")
+            check(act.first { $0.sessionId == "sB" }?.calls == 3 && act.first { $0.sessionId == "sB" }?.freshTokens == (100 + 400) + (2_000 + 1_000) + (700 + 300),
+                  "active: fresh tokens + calls per session")
+            check(act.first?.sessionId == "sA" && act.first?.lastModel == "claude-sonnet-5-5 (advisor)", "active: newest activity first, last model")
+            check(store.activeSessions(since: t1.addingTimeInterval(60)).isEmpty, "active: nothing after the last event")
+
+            // advisor
+            let adv = store.advisorTotals(in: .today)
+            check(adv.consults == 2 && adv.averageContextTokens == Double((10_000 + 20_000 + 30_000) + 4_000) / 2, "advisor: consult count + average context")
+            check(abs(adv.usage.costUSD - (advO + advS)) < 1e-9 && adv.byModel.map(\.model).sorted() == ["claude-opus-5-5", "claude-sonnet-5-5"],
+                  "advisor: priced as base models")
+
+            // previous period: Today -> same clock span yesterday; 28 days -> nil (outside the live window)
+            let length = nowI.timeIntervalSince(tI)
+            if length > 4 {
+                let y = cal.date(byAdding: .day, value: -1, to: tI)!
+                add(ce(y.addingTimeInterval(length / 2), "claude-sonnet-5-5", input: 1_000_000, session: "sY"))
+                add(ce(y.addingTimeInterval(length + 60), "claude-sonnet-5-5", input: 7_000_000, session: "sY"))   // outside the same-span window
+                let prev = store.previousPeriodTotals(for: .today, now: nowI)
+                check(prev?.calls == 1 && prev?.freshInput == 1_000_000 && abs((prev?.costUSD ?? 0) - 2.0) < 1e-9,
+                      "previous (Today): same clock span yesterday only (\(String(describing: prev?.calls)) calls)")
+                let r = store.previousPeriodRange(for: .today, now: nowI)
+                check(r?.start == y && abs((r?.duration ?? 0) - length) < 1e-6, "previous (Today): range")
+                // 7 days: the preceding window of equal length is [start - L, start)
+                let wkStart = cal.date(byAdding: .day, value: -6, to: tI)!
+                let wr = store.previousPeriodRange(for: .week, now: nowI)
+                check(wr?.end == wkStart && abs((wr?.duration ?? 0) - nowI.timeIntervalSince(wkStart)) < 1e-6, "previous (7 days): contiguous, equal length")
+            }
+            check(store.previousPeriodTotals(for: .month, now: nowI) == nil, "previous (28 days): nil, not inside the live window")
+            check(store.previousPeriodRange(for: .week, now: nowI) != nil && store.previousPeriodRange(for: .month, now: nowI) == nil,
+                  "previous: 7 days has a window inside the live 28 days, 28 days does not")
+            check(store.eventsAreSorted, "insights fixtures kept events sorted")
         }
 
         print(failures == 0 ? "store checks passed" : "store checks FAILED: \(failures)")

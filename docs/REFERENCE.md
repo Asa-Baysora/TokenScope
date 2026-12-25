@@ -156,8 +156,10 @@ Defined in `Models.swift`. All token integers; money/percent never here.
 `enum UsageOrigin: String, CaseIterable { claudeCode, codex, ollama, lmStudio }`
 - `displayName` → `"Claude"`, `"Codex"`, `"Ollama"`, `"LM Studio"`.
 - **Classification rule** (`classifyClaudeCode(model:)`): a Claude Code transcript
-  line is `.claudeCode` iff `model.lowercased().hasPrefix("claude")`, otherwise
-  `.ollama`. This is how "Claude Code pointed at Ollama" is attributed to Ollama even
+  line is `.claudeCode` iff `isClaudeModelID(model)` (case-insensitive prefix `claude`,
+  or the Bedrock/gateway forms `anthropic.claude…`, `<region>.anthropic.claude…` with a
+  short alphabetic region such as `us.`/`eu.`/`apac.`, and `anthropic/claude…`; never a
+  substring match), otherwise `.ollama`. This is how "Claude Code pointed at Ollama" is attributed to Ollama even
   though the durable record is a Claude Code transcript. Codex and LM Studio never go
   through this path — they come only from their own watchers.
 
@@ -172,6 +174,13 @@ Defined in `Models.swift`. All token integers; money/percent never here.
 fields include token accuracy, operation, status, execution location, endpoint/request
 id, HTTP/finish/error category, duration breakdown, TTFT, and tokens/sec. Errors are
 sanitized categories only. The type is versioned-journal `Codable` and `Equatable`.
+Claude-transcript-only fields (decoded with `decodeIfPresent` defaults, so older journals
+load): `isSubagent` (`isSidechain` / `agentId` / a `subagents/` path component),
+`agentType` (`attributionAgent`, interned), `gitBranch` (interned), and
+`cacheCreation1hTokens` (a **subset** of `cacheCreationTokens`; the 5-minute share is the
+remainder). `projectName` is the git-resolved project (`ProjectResolver`: strips
+`/.claude/worktrees/<name>`, walks up to the nearest ancestor containing `.git`, never
+claiming `/` or `$HOME`; falls back to the last path component; cached per cwd).
 
 ### `LiveCall`
 `id, provider, model, inputTokens, outputTokens, outputAccuracy, operation, startedAt,
@@ -244,8 +253,16 @@ how it feeds the store → privacy → limitations.** Source file named in the h
 - **Poll discipline:** a `DispatchSourceTimer`, `deadline: .now()+3.0, repeating: 1.0`
   (starts 3s after launch, then every **1 s**). Tracks a per-file **byte offset**;
   only advances past **complete lines** (a trailing partial line is left for next
-  tick). Stats only recently-modified ("hot") files each tick; a full directory walk
-  runs every **10th** tick (the timer carries 0.3 s leeway, so the cadence is ~1 s, not exact; idle-CPU discipline — see [§15](#15-footprint-and-efficiency-invariants)).
+  tick). Stats only recently-modified ("hot") files each tick. Every **10th** tick runs a
+  discovery pass (the timer carries 0.3 s leeway, so the cadence is ~1 s, not exact;
+  idle-CPU discipline — see [§15](#15-footprint-and-efficiency-invariants)): an
+  INCREMENTAL `TranscriptWalk` (one raw `lstat` per known directory, `readdir` only of
+  directories whose mtime changed; new files/directories appear as a changed parent
+  mtime) plus a prune of cold files from the hot set; an unconditional FULL walk (every
+  directory re-listed) runs at startup and every **300th** tick (~5 min,
+  `fullBackstopEveryTicks`). Every 10th-tick pass also raw-`lstat`s EVERY known transcript
+  (size + mtime): an append to a COLD file (idle >3 min; appends never change the directory
+  mtime) is read within ~10 s as before, and the hot set is recomputed from that stat.
 - **Byte pre-filters (before any JSON decode):** a line is decoded as a usage event
   only if it contains the literal bytes `"assistant"` (`assistantMarker`); title
   extraction keys off `"ai-title"`, `"summary"`, and a user marker (the first two are
@@ -280,11 +297,16 @@ how it feeds the store → privacy → limitations.** Source file named in the h
   bytes. 954 MB / 156k lines: 7.0 s / 1.5 GB RSS before, 1.9 s / 82 MB after.
 - **Usage parse:** decodes `type == "assistant"`, reads `message.model` and
   `message.usage.{input_tokens, output_tokens, cache_read_input_tokens,
-  cache_creation_input_tokens}` (logic in `ClaudeTranscriptParser.swift`, unit-tested by
+  cache_creation_input_tokens}` plus `output_tokens_details.thinking_tokens` →
+  `reasoningTokens` (a subset of output, never added to totals again) and
+  `cache_creation.ephemeral_1h_input_tokens` → `cacheCreation1hTokens` (logic in `ClaudeTranscriptParser.swift`, unit-tested by
   `tools/verify-transcript.swift`). Provider = `classifyClaudeCode(model:)`. **Skips
   `model == "<synthetic>"`** lines entirely.
-- **Unfinalized messages (estimated):** messages ending in `tool_use` never receive a
-  `stop_reason`; every line carries the `message_start` usage snapshot (output ~1–10)
+- **Unfinalized messages (estimated):** a line with no `stop_reason` is a streaming
+  snapshot for EVERY provider: `tokenAccuracy = .estimated`, `status = .running`, never
+  `.exact`. (Measured 2026-12: only 6 of 17,105 messages never get a `stop_reason`;
+  the older "about half" figure predates Claude Code writing final usage on tool_use
+  messages.) For such a message every line carries the `message_start` usage snapshot (output ~1–10)
   although the content holds thinking + text + tool input. Input/cache fields are
   correct. Claude Code writes one content block per line, so the parser accumulates
   content chars (text + thinking + compact-JSON tool input, de-duplicated by block)
@@ -294,8 +316,11 @@ how it feeds the store → privacy → limitations.** Source file named in the h
   `tokenAccuracy = .estimated` (`ClaudeTranscriptParser.charsPerToken`, measured ≈4
   chars/token on finalized messages). `EventReconciler` ranks `.exact` > `.estimated`
   before token sum, so a later finalized line replaces the estimate and an estimate
-  never downgrades an exact record. Ollama-routed transcripts (provider `.ollama`)
-  stay `.exact` (proxy shadowing requires an exact transcript twin). The UI already
+  never downgrades an exact record. A finalized observation also outranks a non-final one
+  before token sums are compared (a non-final Ollama-routed `message_start` prompt
+  estimate used to beat the final line). Ollama-routed non-final lines keep their observed
+  counts (no content estimate), flagged estimated/running; the proxy twin match needs an
+  exact transcript line, so a message that never finalizes cannot shadow its proxy copy. The UI already
   renders `.estimated` with the `~` prefix / "estimated tokens" tooltip.
 - **Advisor iterations:** finalized lines may carry `usage.iterations[]`; entries of
   type `message` sum to the top-level usage (not re-emitted), while other types
@@ -491,6 +516,13 @@ toggle + login-persistent setup is the planned feature pass.
   no org id → `"Couldn't find org ID in cookie"`; 401/403 →
   `"Cookie rejected (expired?) — re-copy it"`; other non-200 → `"HTTP <code>"`;
   bad JSON → `"Couldn't parse usage response"`; network → `"Network error: …"`.
+- **Pace (`LimitPace.swift`, in memory only):** each successful poll appends one
+  `LimitSample(at, utilization, resetsAt)` per window to a ring of ≤360 (`LimitSampleRing`;
+  a changed `resetsAt` beyond 60 s, or a utilization drop >1 pt, clears the ring — never
+  mixes two windows). `LimitsManager.pace(for: "five_hour")` computes on demand (not
+  published, no timers): least-squares slope over the last 60 min → `LimitPace(slopePerHour,
+  projectedFullAt, reachesBeforeReset)`; nil when <3 samples, <30 min of span, the samples span a
+  reset, or the slope ≤ 0. Checked in `tools/verify-models.swift`.
 - **Scope:** covers claude.ai web + desktop + Claude Code; **excludes Ollama**.
   Unofficial endpoint. Adapted from ClaudeUsageBar.
 
@@ -708,7 +740,13 @@ Exactly one copy is counted:
 - Codex events: `codex:<rollout stem>:<timestamp>:<total in/out>` (NOT file path/offset).
 - LM Studio: prediction id when present, else
   `"lmstudio:<ts>:<prompt>:<predicted>:<model>"`.
-- `eventIDByDedupKey` plus `EventReconciler` upgrades an existing record in place.
+- `eventIDByDedupKey` plus `EventReconciler` upgrades an existing record in place. The
+  slot is found with `eventStampByKey` (dedup key → first-seen timestamp, which a
+  replacement never changes): `indexOfEvent` binary-searches the sorted `events` to that
+  timestamp and scans the equal-timestamp run for the id (was a linear `firstIndex` over
+  ~17k events per live line, and a full id→index map per batch). The stamp map is written
+  beside every key-map write and pruned in `trim()`; a key with no stamp falls back to a
+  linear scan. Checked against a reference fold in `tools/verify-store.swift`.
 
 ### 7.6 Aggregates (computed on demand, no caches to invalidate)
 - `events(in:)` — filters to the period and **excludes shadowed**.
@@ -740,6 +778,48 @@ Exactly one copy is counted:
 - `daily-history.json` — rewritten on each fold/backfill/replay-finish.
 - The 1 Hz clock timer runs **only while `liveCalls` is non-empty**
   (`startTickingIfNeeded`) and stops itself when they drain — no idle wakeups.
+
+### 7.8 Pricing — `Pricing.swift`
+API-equivalent LIST prices (not subscription cost), pure and table-driven;
+`Pricing.cost(of:) -> Double?` returns **nil ("unpriced")** for any model not in
+`Pricing.table` and for every non-Claude provider (local models cost $0 and are never
+priced from Claude's table). `Pricing.asOf` is the price date. Cache writes: 5-minute TTL
+= 1.25× input, 1-hour = 2× input (split by `cacheCreation1hTokens`; events recorded before
+that field existed price as 5-minute writes, a floor). Reasoning is a subset of output, never
+added again. Advisor events (" (advisor)") price as their base model; a `[1m]` suffix and case are
+ignored; Bedrock/gateway ids are unpriced. Estimated-output events yield a floor cost.
+
+| Model | in / out / cache read ($/MTok) | Validation vs Claude Code `cost-state` |
+|---|---|---|
+| fable-5-2 | 8 / 40 / 0.20 | aggregate: 5/5 rows ≤2% (n small; no per-call-matchable session) |
+| fable-5-1 | 10 / 50 / 0.25 | per-call: 8/8 sessions ≤2% (max 1.1%); aggregate 47/49 rows, median 1.0000 |
+| opus-5-5 | 4 / 20 / 0.20 | per-call: 32/32 exact; aggregate 148/151 rows, median 1.0000 |
+| opus-5 | 5 / 25 / 0.50 | aggregate: 22/22 rows ≤0.13% |
+| opus-4-8 | 5 / 25 / 0.50 | aggregate: 2/2 rows exact (thin evidence) |
+| sonnet-5-5 | 2 / 10 / 0.10 | per-call: 41/42 sessions ≤2% (max 4.6%); aggregate 72/78, median 1.0000 |
+| sonnet-5 | 2 / 10 / 0.20 | aggregate: 9/9 rows exact |
+| haiku-5-5 | 0.10 / 0.50 / 0.01 | flat fails (0/26); **prompt > 100,000 tokens ⇒ every class ×5, per call: 26/26 sessions ≤2%** (boundary is `>`; the exact 100,000 edge is untested) |
+
+`claude-opus-5-6` and `claude-sonnet-5-6` are absent from the table on purpose (Claude Code
+itself marks them unknown-cost): unpriced. Residual aggregate outliers are multi-million-token
+session totals where the TTL split cannot be reconstructed exactly. Method: per session ×
+model, Claude Code's own token counts plus the transcript-derived 1h share, compared with
+`costUSD`; sessions with `hasUnknownModelCost` excluded. `tools/verify-pricing.swift` is the pure
+regression (rates, TTL split, tier edge, advisor, unpriced cases).
+
+### 7.9 On-demand insights — `UsageStoreInsights.swift`, `UsageBreakdown.swift`
+Computed when called (no timers, no publishing, no caches) from the sorted `events` window via
+`EventRange`; shadowed events excluded. `UsageBreakdown` = fresh input / output / cache read /
+cache write 5m / 1h / reasoning (subset of output) / calls / estimatedCalls / `costUSD` (priced
+calls only) / `unpricedCalls` (Claude + Codex calls `Pricing` can't price; local models are $0,
+not unpriced). API: `breakdown(in:provider:)`, `delegation(in:)` (main vs subagent, by model,
+`estimatedSubagentCostAtMainModelRates` — an ESTIMATE: subagent tokens at the main-thread
+model's rates), `projects(in:provider:)` (per resolved project with per-branch split),
+`activeSessions(since:)`, `previousPeriodRange(for:)` / `previousPeriodTotals(for:provider:)`
+(Today → same clock span yesterday; 7 days → the contiguous preceding window of equal length;
+nil when that window starts before `eventsCutoff`, so always nil for 28 days),
+`advisorTotals(in:)` (consults, usage, mean prompt size per consult), `events(from:to:)`.
+Checked in `tools/verify-store.swift` §6.
 
 ---
 
@@ -1041,7 +1121,7 @@ View-bound; the rest are read directly.
 | `ProxyPort` | Int | `11435` | proxy listen port |
 | `OllamaPort` | Int | `11434` | Ollama upstream port |
 | `IncludeCoworkSessions` | Bool | `true` | include the built-in Claude Cowork / Desktop agent-session root `~/Library/Application Support/Claude/local-agent-mode-sessions` (second root: after `~/.claude/projects`, before extras; only when the directory exists; deduped against `ExtraClaudeProjectDirs`). Treated like the primary root at launch (history replayed within the window); `audit.jsonl` files there are skipped because they duplicate the session/`subagents` transcripts. Labelled "Cowork" (`ClaudeProjectRoots.Kind`). `defaults write com.tokenscope IncludeCoworkSessions -bool false` to opt out; restart to apply. |
-| `ExtraClaudeProjectDirs` | [String] | `[]` | extra Claude Code transcript roots (absolute, `~` ok) for `CLAUDE_CONFIG_DIR` sessions (`<dir>/projects`); additive to `~/.claude/projects`, deduped after `~`/path standardisation, missing dirs skipped and re-checked on the 10 s full walk; entries are symlink-resolved, `<dir>` is mapped to `<dir>/projects` when that exists, `/` and `$HOME` are rejected. Restart TokenScope to import existing history from a newly added root; before restart only new activity is counted. History older than the 28-day window is never backfilled for roots added later. e.g. `defaults write com.tokenscope ExtraClaudeProjectDirs -array "~/Projects/local-llm-subagents/lean-config/projects"` |
+| `ExtraClaudeProjectDirs` | [String] | `[]` | extra Claude Code transcript roots (absolute, `~` ok) for `CLAUDE_CONFIG_DIR` sessions (`<dir>/projects`); additive to `~/.claude/projects`, deduped after `~`/path standardisation, missing dirs skipped and re-checked on the 10 s discovery pass; entries are symlink-resolved, `<dir>` is mapped to `<dir>/projects` when that exists, `/` and `$HOME` are rejected. Restart TokenScope to import existing history from a newly added root; before restart only new activity is counted. History older than the 28-day window is never backfilled for roots added later. e.g. `defaults write com.tokenscope ExtraClaudeProjectDirs -array "~/Projects/local-llm-subagents/lean-config/projects"` |
 | `CodexSource` | String | `""` (auto) | `local` \| `cookie` \| `""` |
 | `CodexMonitoringEnabled` | Bool | `true` | local Codex scan on/off |
 | `claude_session_cookie` | String | — | claude.ai cookie (secret) |
@@ -1158,8 +1238,13 @@ targets ~0.2% average / ≲1% under write (not yet re-measured on an installed b
 ~165 MB RSS (SwiftUI/AppKit baseline), 8 threads, log capped ~1 MB + one `.1` copy.
 **CPU is the metric to guard.** Do not undo:
 - **TranscriptWatcher/CodexWatcher** stat only recently-modified ("hot") files each
-  second; a full directory walk runs every 10th tick (a full stat of ~300 files/sec was
-  ~3–20% idle CPU).
+  second (a full stat of every file per second was ~3–20% idle CPU). The Claude watcher's
+  10-tick discovery pass is incremental (`TranscriptWalk`: stat directories, list only
+  changed ones; full walk only at startup and every ~5 min). Measured on this machine
+  (2,005 files, 2,168 directories, `tools/bench-walk.swift`; load-dependent): old per-10 s walk
+  0.107–0.132 s CPU (~1.1% of a core); new 10 s pass (directory lstat + lstat of every known
+  file) 0.0048–0.0050 s (~0.05%; directories alone 0.003 s); full backstop 0.075–0.106 s every
+  5 min (~0.03%).
 - **UsageStore's clock timer runs only while calls are live** and stops itself when
   `liveCalls` empties — no idle wakeups recomputing the label.
 - **FileLog** holds one handle open and logs lifecycle only, never per-event; pollers
@@ -1297,6 +1382,10 @@ the rationale lives here.
 |---|---|
 | `TokenScopeApp.swift` | `@main` dispatch, `AppServices` wiring, `MenuBarExtra` scene, menu-bar image assembly, `--snapshot/--gauges/--menubar` |
 | `Models.swift` | `UsageOrigin`, `EventSource`, `UsageEvent`, `LiveCall`, `Totals`, `SessionAgg`, `StatsPeriod`, `DayStat`, `DayAgg` |
+| `UsageStoreInsights.swift` / `UsageBreakdown.swift` | on-demand totals/delegation/projects/active sessions/previous period/advisor; see §7.9 |
+| `Pricing.swift` | API-equivalent list prices + `Pricing.cost(of:)` (nil = unpriced); see §7.8 |
+| `ProjectResolver.swift` | cwd → git-root project name (worktrees folded, cached) |
+| `TranscriptWalk.swift` | incremental per-root transcript discovery (dir-mtime pruned) |
 | `LimitRailPresentation.swift` | pure adaptive-rail ordering, nearest selection, and limit severity thresholds |
 | `UsageStore.swift` | event window, history, backfill, shadowing, dedup, aggregates, persistence, clock |
 | `TranscriptWatcher.swift` | Claude Code transcript tail + session titles + backfill |
