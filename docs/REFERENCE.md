@@ -253,8 +253,16 @@ how it feeds the store → privacy → limitations.** Source file named in the h
 - **Poll discipline:** a `DispatchSourceTimer`, `deadline: .now()+3.0, repeating: 1.0`
   (starts 3s after launch, then every **1 s**). Tracks a per-file **byte offset**;
   only advances past **complete lines** (a trailing partial line is left for next
-  tick). Stats only recently-modified ("hot") files each tick; a full directory walk
-  runs every **10th** tick (the timer carries 0.3 s leeway, so the cadence is ~1 s, not exact; idle-CPU discipline — see [§15](#15-footprint-and-efficiency-invariants)).
+  tick). Stats only recently-modified ("hot") files each tick. Every **10th** tick runs a
+  discovery pass (the timer carries 0.3 s leeway, so the cadence is ~1 s, not exact;
+  idle-CPU discipline — see [§15](#15-footprint-and-efficiency-invariants)): an
+  INCREMENTAL `TranscriptWalk` (one raw `lstat` per known directory, `readdir` only of
+  directories whose mtime changed; new files/directories appear as a changed parent
+  mtime) plus a prune of cold files from the hot set; an unconditional FULL walk (every
+  directory re-listed, every file's size stat'ed) runs at startup and every **300th** tick
+  (~5 min, `fullBackstopEveryTicks`). Consequence: a COLD file (not written for >3 min)
+  that is appended without any rename is noticed by the backstop, ≤ ~5 min later, not
+  within 10 s; once it is written it is hot and tailed every second.
 - **Byte pre-filters (before any JSON decode):** a line is decoded as a usage event
   only if it contains the literal bytes `"assistant"` (`assistantMarker`); title
   extraction keys off `"ai-title"`, `"summary"`, and a user marker (the first two are
@@ -1031,7 +1039,7 @@ View-bound; the rest are read directly.
 | `ProxyPort` | Int | `11435` | proxy listen port |
 | `OllamaPort` | Int | `11434` | Ollama upstream port |
 | `IncludeCoworkSessions` | Bool | `true` | include the built-in Claude Cowork / Desktop agent-session root `~/Library/Application Support/Claude/local-agent-mode-sessions` (second root: after `~/.claude/projects`, before extras; only when the directory exists; deduped against `ExtraClaudeProjectDirs`). Treated like the primary root at launch (history replayed within the window); `audit.jsonl` files there are skipped because they duplicate the session/`subagents` transcripts. Labelled "Cowork" (`ClaudeProjectRoots.Kind`). `defaults write com.tokenscope IncludeCoworkSessions -bool false` to opt out; restart to apply. |
-| `ExtraClaudeProjectDirs` | [String] | `[]` | extra Claude Code transcript roots (absolute, `~` ok) for `CLAUDE_CONFIG_DIR` sessions (`<dir>/projects`); additive to `~/.claude/projects`, deduped after `~`/path standardisation, missing dirs skipped and re-checked on the 10 s full walk; entries are symlink-resolved, `<dir>` is mapped to `<dir>/projects` when that exists, `/` and `$HOME` are rejected. Restart TokenScope to import existing history from a newly added root; before restart only new activity is counted. History older than the 28-day window is never backfilled for roots added later. e.g. `defaults write com.tokenscope ExtraClaudeProjectDirs -array "~/Projects/local-llm-subagents/lean-config/projects"` |
+| `ExtraClaudeProjectDirs` | [String] | `[]` | extra Claude Code transcript roots (absolute, `~` ok) for `CLAUDE_CONFIG_DIR` sessions (`<dir>/projects`); additive to `~/.claude/projects`, deduped after `~`/path standardisation, missing dirs skipped and re-checked on the 10 s discovery pass; entries are symlink-resolved, `<dir>` is mapped to `<dir>/projects` when that exists, `/` and `$HOME` are rejected. Restart TokenScope to import existing history from a newly added root; before restart only new activity is counted. History older than the 28-day window is never backfilled for roots added later. e.g. `defaults write com.tokenscope ExtraClaudeProjectDirs -array "~/Projects/local-llm-subagents/lean-config/projects"` |
 | `CodexSource` | String | `""` (auto) | `local` \| `cookie` \| `""` |
 | `CodexMonitoringEnabled` | Bool | `true` | local Codex scan on/off |
 | `claude_session_cookie` | String | — | claude.ai cookie (secret) |
@@ -1145,8 +1153,12 @@ targets ~0.2% average / ≲1% under write (not yet re-measured on an installed b
 ~165 MB RSS (SwiftUI/AppKit baseline), 8 threads, log capped ~1 MB + one `.1` copy.
 **CPU is the metric to guard.** Do not undo:
 - **TranscriptWatcher/CodexWatcher** stat only recently-modified ("hot") files each
-  second; a full directory walk runs every 10th tick (a full stat of ~300 files/sec was
-  ~3–20% idle CPU).
+  second (a full stat of every file per second was ~3–20% idle CPU). The Claude watcher's
+  10-tick discovery pass is incremental (`TranscriptWalk`: stat directories, list only
+  changed ones; full walk only at startup and every ~5 min). Measured on this machine
+  (2,005 files, 2,168 directories, `tools/bench-walk.swift`): old per-10 s walk 0.107 s CPU
+  (~1.1% of a core); incremental 0.0033–0.0039 s CPU (~0.04%); full backstop 0.075 s every
+  5 min (~0.02%).
 - **UsageStore's clock timer runs only while calls are live** and stops itself when
   `liveCalls` empties — no idle wakeups recomputing the label.
 - **FileLog** holds one handle open and logs lifecycle only, never per-event; pollers

@@ -175,13 +175,42 @@ final class TranscriptWatcher {
         }
     }
 
+    /// One incremental walker per root (`TranscriptWalk`); state lives as long as the root.
+    private var walkers: [String: TranscriptWalk] = [:]
+
+    private func walker(for root: URL) -> TranscriptWalk {
+        walkers[root.path] ?? TranscriptWalk(root: root, kind: rootKinds[root.path] ?? .extra)
+    }
+
+    /// Every transcript, from a FULL (unconditional) walk of every root; also resets
+    /// each walker's directory state. Used at bootstrap and by the backstop pass.
     private func jsonlFiles() -> [URL] {
         var out: [URL] = []
         var seen = Set<String>()
+        walkers = walkers.filter { knownRoots.contains($0.key) }
         for root in roots {
-            for u in enumerate(root) where seen.insert(u.path).inserted {  // nested roots: first root wins
-                out.append(u)
-                fileRoot[u.path] = root.path
+            var w = walker(for: root)
+            let paths = w.walk(full: true).all.sorted()
+            walkers[root.path] = w
+            for path in paths where seen.insert(path).inserted {  // nested roots: first root wins
+                out.append(URL(fileURLWithPath: path))
+                fileRoot[path] = root.path
+            }
+        }
+        return out
+    }
+
+    /// Transcripts first seen by an INCREMENTAL walk (changed directories only).
+    private func newJSONLFiles() -> [URL] {
+        var out: [URL] = []
+        walkers = walkers.filter { knownRoots.contains($0.key) }
+        for root in roots {
+            var w = walker(for: root)
+            let added = w.walk(full: false).added
+            walkers[root.path] = w
+            for path in added where fileRoot[path] == nil {   // nested roots: first root wins
+                out.append(URL(fileURLWithPath: path))
+                fileRoot[path] = root.path
             }
         }
         return out
@@ -194,12 +223,18 @@ final class TranscriptWatcher {
     // per second to ~O(1).
     private var tick = 0
     private var activePaths: Set<String> = []
-    private static let fullScanEveryTicks = 10        // full walk every ~10s
+    private static let fullScanEveryTicks = 10        // periodic discovery pass every ~10s
+    /// Unconditional full walk (every directory re-listed, every file stat'ed): at
+    /// startup (tick 0) and then every 300 ticks (~5 min). The ~10 s passes in between
+    /// only stat directories and list the ones whose mtime changed.
+    private static let fullBackstopEveryTicks = 300
     private static let hotWindow: TimeInterval = 180  // "active" = written in last 3 min
 
     private func scan() {
-        if tick % Self.fullScanEveryTicks == 0 {
+        if tick % Self.fullBackstopEveryTicks == 0 {
             fullScan()
+        } else if tick % Self.fullScanEveryTicks == 0 {
+            incrementalScan()
         } else {
             for path in activePaths { checkFile(URL(fileURLWithPath: path)) }
         }
@@ -219,6 +254,27 @@ final class TranscriptWatcher {
             if (vals?.contentModificationDate ?? .distantPast) > hotCutoff { active.insert(u.path) }
         }
         activePaths = active
+    }
+
+    /// Cheap periodic pass: new files/directories appear as a changed parent-directory
+    /// mtime (appends to known files are the hot-file check's job; a cold file that is
+    /// appended without a rename is picked up by the next backstop walk at the latest).
+    /// Also drops files that went cold from the hot set.
+    private func incrementalScan() {
+        refreshRoots(seed: true)
+        let hotCutoff = Date().addingTimeInterval(-Self.hotWindow)
+        for u in newJSONLFiles() {
+            let vals = try? u.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+            let size = UInt64(vals?.fileSize ?? 0)
+            let off = offsets[u.path] ?? 0
+            if size > off { readNew(u, from: off) }
+            else if size < off { offsets[u.path] = size }
+            if (vals?.contentModificationDate ?? .distantPast) > hotCutoff { activePaths.insert(u.path) }
+        }
+        for path in activePaths {
+            let m = (try? URL(fileURLWithPath: path).resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+            if (m ?? .distantPast) <= hotCutoff { activePaths.remove(path) }
+        }
     }
 
     private func checkFile(_ url: URL) {

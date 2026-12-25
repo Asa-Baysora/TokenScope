@@ -39,6 +39,7 @@ swiftc Sources/TokenScope/Models.swift \
   -o "$cache_root/lmstudio-checks"
 
 swiftc Sources/TokenScope/ClaudeProjectRoots.swift \
+  Sources/TokenScope/TranscriptWalk.swift \
   tools/verify-claude-roots.swift \
   -o "$cache_root/roots-checks"
 "$cache_root/roots-checks"
@@ -78,6 +79,7 @@ swiftc Sources/TokenScope/Models.swift \
   Sources/TokenScope/HTTPRequestScanner.swift \
   Sources/TokenScope/HTTPIdentityEncodingRewriter.swift \
   Sources/TokenScope/TranscriptWatcher.swift \
+  Sources/TokenScope/TranscriptWalk.swift \
   Sources/TokenScope/ClaudeProjectRoots.swift \
   Sources/TokenScope/ClaudeTranscriptParser.swift \
   Sources/TokenScope/ProjectResolver.swift \
