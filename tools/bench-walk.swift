@@ -54,8 +54,20 @@ struct BenchWalk {
             st = 0; li = 0; added = 0
             for i in walks.indices { let r = walks[i].walk(full: false); st += r.dirsStatted; li += r.dirsListed; added += r.added.count }
         }
-        report("incr (TranscriptWalk, nothing changed)", (cpu() - c0) / Double(iters), Date().timeIntervalSince(w0) / Double(iters),
+        report("incr dirs only (TranscriptWalk)", (cpu() - c0) / Double(iters), Date().timeIntervalSince(w0) / Double(iters),
                "dirs stat'ed \(st), listed \(li), new files \(added)")
+        // incremental + raw lstat of every known file (what the watcher's 10 s pass now does)
+        c0 = cpu(); w0 = Date()
+        var statted = 0
+        for _ in 0..<iters {
+            st = 0; li = 0; statted = 0
+            for i in walks.indices {
+                let r = walks[i].walk(full: false); st += r.dirsStatted; li += r.dirsListed
+                for p in walks[i].knownFiles { if TranscriptWalk.fileStat(p) != nil { statted += 1 } }
+            }
+        }
+        report("incr + lstat every known file", (cpu() - c0) / Double(iters), Date().timeIntervalSince(w0) / Double(iters),
+               "dirs stat'ed \(st), listed \(li), files lstat'ed \(statted)")
     }
 
     static func report(_ name: String, _ cpuS: Double, _ wall: Double, _ extra: String) {

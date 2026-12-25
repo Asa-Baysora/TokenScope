@@ -425,6 +425,27 @@ struct StoreChecks {
                   "route: the same event below another root's watermark drops")
         }
 
+        // 7. A COLD file (not written for >3 min at launch) that is appended later is read by the next ~10 s
+        //    discovery pass, not only by the 5-minute backstop (appends don't change the directory mtime).
+        do {
+            wipe()
+            let root = dir.appendingPathComponent("coldroot/projects", isDirectory: true)
+            let file = root.appendingPathComponent("p/cold.jsonl")
+            let t0 = now.addingTimeInterval(-3600)
+            writeTranscript(file, [("cold1", t0, 11)], mtime: now.addingTimeInterval(-1800))
+            let (s7, w7) = launch(roots: [(root, .primary)])
+            check(s7.events.count == 1, "cold append: initial replay read the first line (\(s7.events.count))")
+            let extra = dir.appendingPathComponent("coldextra.jsonl")
+            writeTranscript(extra, [("cold2", t0.addingTimeInterval(60), 22)], mtime: now)
+            let fh = try! FileHandle(forWritingTo: file)
+            fh.seekToEndOfFile(); fh.write(try! Data(contentsOf: extra)); try! fh.close()
+            let until = Date().addingTimeInterval(45)
+            while s7.events.count < 2 && Date() < until { RunLoop.main.run(until: Date().addingTimeInterval(0.25)) }
+            check(s7.events.count == 2 && s7.events.contains { $0.outputTokens == 22 },
+                  "cold append picked up by the periodic pass within 45 s (events: \(s7.events.count))")
+            w7.stop()
+        }
+
         // 6. On-demand insights (UsageStoreInsights): breakdown, delegation, projects, active sessions,
         //    previous period, advisor. Exact arithmetic on hand-built events (scratch support dir).
         do {

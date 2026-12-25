@@ -259,10 +259,10 @@ how it feeds the store → privacy → limitations.** Source file named in the h
   INCREMENTAL `TranscriptWalk` (one raw `lstat` per known directory, `readdir` only of
   directories whose mtime changed; new files/directories appear as a changed parent
   mtime) plus a prune of cold files from the hot set; an unconditional FULL walk (every
-  directory re-listed, every file's size stat'ed) runs at startup and every **300th** tick
-  (~5 min, `fullBackstopEveryTicks`). Consequence: a COLD file (not written for >3 min)
-  that is appended without any rename is noticed by the backstop, ≤ ~5 min later, not
-  within 10 s; once it is written it is hot and tailed every second.
+  directory re-listed) runs at startup and every **300th** tick (~5 min,
+  `fullBackstopEveryTicks`). Every 10th-tick pass also raw-`lstat`s EVERY known transcript
+  (size + mtime): an append to a COLD file (idle >3 min; appends never change the directory
+  mtime) is read within ~10 s as before, and the hot set is recomputed from that stat.
 - **Byte pre-filters (before any JSON decode):** a line is decoded as a usage event
   only if it contains the literal bytes `"assistant"` (`assistantMarker`); title
   extraction keys off `"ai-title"`, `"summary"`, and a user marker (the first two are
@@ -1205,9 +1205,10 @@ targets ~0.2% average / ≲1% under write (not yet re-measured on an installed b
   second (a full stat of every file per second was ~3–20% idle CPU). The Claude watcher's
   10-tick discovery pass is incremental (`TranscriptWalk`: stat directories, list only
   changed ones; full walk only at startup and every ~5 min). Measured on this machine
-  (2,005 files, 2,168 directories, `tools/bench-walk.swift`): old per-10 s walk 0.107 s CPU
-  (~1.1% of a core); incremental 0.0033–0.0039 s CPU (~0.04%); full backstop 0.075 s every
-  5 min (~0.02%).
+  (2,005 files, 2,168 directories, `tools/bench-walk.swift`; load-dependent): old per-10 s walk
+  0.107–0.132 s CPU (~1.1% of a core); new 10 s pass (directory lstat + lstat of every known
+  file) 0.0048–0.0050 s (~0.05%; directories alone 0.003 s); full backstop 0.075–0.106 s every
+  5 min (~0.03%).
 - **UsageStore's clock timer runs only while calls are live** and stops itself when
   `liveCalls` empties — no idle wakeups recomputing the label.
 - **FileLog** holds one handle open and logs lifecycle only, never per-event; pollers

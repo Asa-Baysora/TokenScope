@@ -135,6 +135,8 @@ extension UsageStore {
             if e.isSubagent { d.subagent.add(e); m.subagent.add(e) }
             else {
                 d.main.add(e); m.main.add(e)
+                // An advisor consult is a different model's side call, not "the model running the session".
+                if e.model.hasSuffix(ClaudeTranscriptParser.advisorModelSuffix) { models[e.model] = m; continue }
                 var c = mainCalls[e.model] ?? (0, 0); c.calls += 1; c.out += e.outputTokens; mainCalls[e.model] = c
             }
             models[e.model] = m

@@ -8,7 +8,7 @@ import Foundation
 /// - A message with a `stop_reason` carries final usage → `.exact`. A line without
 ///   one is never `.exact` for any provider (status `.running`; see below).
 /// - `usage.output_tokens_details.thinking_tokens` (a SUBSET of output) → `reasoningTokens`.
-/// - A message that never gets one (it ends in `tool_use`) keeps the
+/// - A message that never gets one (rare: ~6 of 17k measured) keeps the
 ///   `message_start` snapshot (output_tokens ~1–10) on every line. Claude Code
 ///   writes ONE content block per line, so content size is accumulated per
 ///   `message.id:requestId` across lines and the event is

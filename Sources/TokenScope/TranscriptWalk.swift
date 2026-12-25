@@ -36,6 +36,17 @@ struct TranscriptWalk {
     private var dirs: [String: DirState] = [:]
     private var known = Set<String>()
 
+    /// Every transcript currently known for this root.
+    var knownFiles: Set<String> { known }
+
+    /// (size, mtime) of a file via one raw `lstat` (no `URL`/`resourceValues` allocation); nil if gone.
+    static func fileStat(_ path: String) -> (size: UInt64, mtime: Date)? {
+        var st = stat()
+        guard lstat(path, &st) == 0 else { return nil }
+        return (UInt64(st.st_size),
+                Date(timeIntervalSince1970: Double(st.st_mtimespec.tv_sec) + Double(st.st_mtimespec.tv_nsec) / 1e9))
+    }
+
     init(root: URL, kind: ClaudeProjectRoots.Kind) {
         self.root = root.path
         self.allowedHidden = ClaudeProjectRoots.descendableHiddenDirectories(for: kind)

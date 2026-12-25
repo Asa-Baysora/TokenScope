@@ -197,10 +197,10 @@ memory is framework baseline and not cheaply reducible without leaving SwiftUI.
 
 Idle CPU must stay near zero. Measured regressions that were fixed; don't undo:
 - **TranscriptWatcher** stats only recently-modified ("hot") files each second
-  and runs an incremental discovery pass every 10th tick (`TranscriptWalk`: lstat each
-  directory, list only those whose mtime changed; unconditional full walk at startup and
-  every 300 ticks) — NOT a full stat of every file every second (that alone was ~3–20%
-  idle CPU; the old per-10 s enumerator walk was ~0.11 s CPU over ~2,000 files).
+  and runs a cheap discovery pass every 10th tick (`TranscriptWalk`: lstat each directory,
+  list only those whose mtime changed, raw-lstat every known file for cold appends;
+  unconditional full walk at startup and every 300 ticks) — NOT a full stat of every file every second (that alone was ~3–20%
+  idle CPU; the old per-10 s enumerator walk was ~0.11–0.13 s CPU over ~2,000 files; the new pass is ~0.005 s).
 - **UsageStore's clock timer runs only while calls are live** (`startTickingIfNeeded`),
   stopping itself when `liveCalls` empties — no idle wakeups recomputing the label.
 - **FileLog holds one file handle open** and does NOT log per-event (per-event at

@@ -256,25 +256,27 @@ final class TranscriptWatcher {
         activePaths = active
     }
 
-    /// Cheap periodic pass: new files/directories appear as a changed parent-directory
-    /// mtime (appends to known files are the hot-file check's job; a cold file that is
-    /// appended without a rename is picked up by the next backstop walk at the latest).
-    /// Also drops files that went cold from the hot set.
+    /// Periodic pass (~10 s): (1) incremental discovery — new files/directories appear as
+    /// a changed parent-directory mtime; (2) a raw `lstat` of EVERY known transcript for
+    /// size + mtime, so an append to a COLD file (a resumed session after >3 min idle;
+    /// appends never change the directory mtime) is read within ~10 s exactly as the old
+    /// walk did, and the hot set is recomputed from the same stat. The cost the old walk
+    /// paid was FileManager + `URL.resourceValues`, not the stat itself.
     private func incrementalScan() {
         refreshRoots(seed: true)
+        _ = newJSONLFiles()        // advances each walker; records `fileRoot` for new files
         let hotCutoff = Date().addingTimeInterval(-Self.hotWindow)
-        for u in newJSONLFiles() {
-            let vals = try? u.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
-            let size = UInt64(vals?.fileSize ?? 0)
-            let off = offsets[u.path] ?? 0
-            if size > off { readNew(u, from: off) }
-            else if size < off { offsets[u.path] = size }
-            if (vals?.contentModificationDate ?? .distantPast) > hotCutoff { activePaths.insert(u.path) }
+        var active: Set<String> = []
+        for root in roots {
+            for path in walkers[root.path]?.knownFiles ?? [] where fileRoot[path] == root.path {
+                guard let st = TranscriptWalk.fileStat(path) else { continue }
+                let off = offsets[path] ?? 0
+                if st.size > off { readNew(URL(fileURLWithPath: path), from: off) }
+                else if st.size < off { offsets[path] = st.size }
+                if st.mtime > hotCutoff { active.insert(path) }
+            }
         }
-        for path in activePaths {
-            let m = (try? URL(fileURLWithPath: path).resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
-            if (m ?? .distantPast) <= hotCutoff { activePaths.remove(path) }
-        }
+        activePaths = active
     }
 
     private func checkFile(_ url: URL) {
