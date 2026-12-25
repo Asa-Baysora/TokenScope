@@ -47,6 +47,7 @@ struct MenuView: View {
     // every origin that has usage in the period.
     @AppStorage("HiddenFrontPageOrigins") private var hiddenOriginsRaw = ""
     @AppStorage("MenuBarItems") private var menuBarItemsRaw = "tokens"
+    @AppStorage(MenuBarRender.GaugeStyle.key) private var gaugeStyleRaw = MenuBarRender.GaugeStyle.dial.rawValue
     // How Codex usage is tracked: "local" (this Mac's ~/.codex sessions) or
     // "cookie" (the ChatGPT web endpoint — comprehensive & always current). Empty
     // = auto: prefer the cookie when one is connected, else local.
@@ -286,7 +287,7 @@ struct MenuView: View {
                 } label: {
                     VStack(spacing: 2) {
                         Image(systemName: tab.icon).font(.system(size: 12))
-                        Text(tab.title).font(.system(size: 9.5, weight: selected ? .semibold : .regular))
+                        Text(tab.title).font(.system(size: 10, weight: selected ? .semibold : .regular))
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 6)
@@ -333,7 +334,7 @@ struct MenuView: View {
                 HStack(spacing: 5) {
                     Circle().fill(aggregate.color).frame(width: 6, height: 6)
                     Text(aggregate.text)
-                        .font(.system(size: 10.5))
+                        .font(.system(size: 11))
                         .lineLimit(1)
                 }
                 .foregroundStyle(.secondary)
@@ -460,11 +461,11 @@ struct MenuView: View {
             : LimitRailPresentation.resetText(reading.resetsAt)
         return VStack(alignment: .leading, spacing: 0) {
             Text(reading.label)
-                .font(.system(size: 10.5))
+                .font(.system(size: 11))
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
             Text(pct)
-                .font(.system(size: 16, weight: .semibold, design: .monospaced))
+                .font(.system(size: 15, weight: .semibold, design: .monospaced))
                 .foregroundStyle(textColor)
                 .padding(.top, 5).padding(.bottom, 4)
             GeometryReader { geo in
@@ -529,7 +530,7 @@ struct MenuView: View {
                 Spacer()
                 Text(period == .today ? "per hour\(chartIncludeCache ? " · incl. cache" : "")"
                                       : "per day\(chartIncludeCache ? " · incl. cache" : "")")
-                    .font(.system(size: 10)).foregroundStyle(.tertiary)
+                    .font(.system(size: 10)).foregroundStyle(.secondary)
             }
             .padding(.bottom, 12)
 
@@ -541,58 +542,72 @@ struct MenuView: View {
                           ? "~ means \(totals.estimated) call\(totals.estimated == 1 ? "" : "s") in this period have estimated output tokens (counted from visible text before final usage arrived); the total is a floor."
                           : "")
                 Text("tokens")
-                    .font(.system(size: 10)).foregroundStyle(.tertiary)
+                    .font(.system(size: 10)).foregroundStyle(.secondary)
             }
             .padding(.bottom, 11)
 
             if !isHidden(.providers), !split.isEmpty {
-                VStack(spacing: 9) {
-                    ForEach(split, id: \.origin.rawValue) { entry in
-                        providerUsageBar(entry.origin, value: entry.value, maxValue: splitMax)
+                if split.count == 1, let only = split.first {
+                    // One provider: a full-width bar adds nothing, so a one-line legend.
+                    Button { animateFacetChange { usageDetail = .providers } } label: {
+                        HStack(spacing: 6) {
+                            BrandMarkView(origin: only.origin, size: 11)
+                            Text(frontPageLabel(only.origin)).font(.system(size: 12))
+                            Spacer()
+                            Text(Fmt.compact(only.value))
+                                .font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary)
+                        }
                     }
+                    .buttonStyle(.plain)
+                    .padding(.bottom, 8)
+                    .accessibilityLabel("\(frontPageLabel(only.origin)), \(Fmt.compact(only.value)) tokens. Show providers and models.")
+                } else {
+                    VStack(spacing: 7) {
+                        ForEach(split, id: \.origin.rawValue) { entry in
+                            providerUsageBar(entry.origin, value: entry.value, maxValue: splitMax)
+                        }
+                    }
+                    .padding(.bottom, 8)
                 }
-                .padding(.bottom, 9)
             }
 
             if !isHidden(.chart) {
-                let barMode = chartModeRaw == "bar"
-                HStack(spacing: 6) {
-                    chartPill("Bars", selected: barMode,
-                              help: "Per-slot provider breakdown") { chartModeRaw = "bar" }
-                    chartPill("Line", selected: !barMode,
-                              help: "Smoothed total over the period") { chartModeRaw = "line" }
-                    Spacer()
-                    if barMode { barStylePills }
-                }
-                .padding(.bottom, 5)
-
-                if barMode {
+                // Plot height: ~85 pt with a one-line legend; shrinks (min 49) as
+                // provider bars claim facet height, so the chip row never clips.
+                let plotH = min(85, max(49, 85 - 29 * CGFloat(max(split.count - 1, 0))))
+                if chartModeRaw == "bar" {
                     let bars = chartBars
-                    usageBarPlot(bars, height: 49)
-                        .frame(height: 49)
+                    usageBarPlot(bars, height: plotH)
+                        .frame(height: plotH)
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel(chartSummary(bars))
                     HStack {
                         Text(leadingEdgeLabel(bars))
                         Spacer()
+                        if let peakBar = bars.max(by: { $0.total < $1.total }), peakBar.total > 0 {
+                            Text("peak \(Fmt.compact(peakBar.total)) · \(peakDateLabel(peakBar.day))")
+                        }
+                        Spacer()
                         Text(trailingEdgeLabel(bars))
                     }
-                    .font(.system(size: 9, design: .monospaced))
-                    .foregroundStyle(.tertiary)
-                    .padding(.bottom, 9)
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .padding(.top, 3).padding(.bottom, 8)
                 } else {
                     usageSparkline(spark)
-                        .frame(height: 49)
+                        .frame(height: plotH)
                     HStack {
                         Text(period == .today ? "00:00" : period.label)
                         Spacer()
                         if let peak {
-                            Text("peak \(sparkPeakLabel(peak.offset)) · \(Fmt.compact(peak.element))")
+                            Text("peak \(Fmt.compact(peak.element)) · \(sparkPeakLabel(peak.offset))")
                         }
                         Spacer()
                         Text(period == .today ? "now" : "today")
                     }
-                    .font(.system(size: 9, design: .monospaced))
-                    .foregroundStyle(.tertiary)
-                    .padding(.bottom, 9)
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .padding(.top, 3).padding(.bottom, 8)
                 }
             }
 
@@ -602,9 +617,9 @@ struct MenuView: View {
                 if !isHidden(.sessions) {
                     Button { animateFacetChange { usageDetail = .sessions } } label: {
                         VStack(alignment: .leading, spacing: 1) {
-                            Text("top project").font(.system(size: 9)).foregroundStyle(.secondary)
+                            Text("top project").font(.system(size: 10)).foregroundStyle(.secondary)
                             Text(topProjectName ?? "No project yet")
-                                .font(.system(size: 11.5, weight: .medium))
+                                .font(.system(size: 12, weight: .medium))
                                 .lineLimit(1).truncationMode(.middle)
                         }
                         .padding(.horizontal, 10).padding(.vertical, 7)
@@ -623,7 +638,7 @@ struct MenuView: View {
                 let selected = period == option
                 Button { animateFacetChange { periodRaw = option.rawValue } } label: {
                     Text(option.label)
-                        .font(.system(size: 10.5, weight: selected ? .semibold : .regular))
+                        .font(.system(size: 11, weight: selected ? .semibold : .regular))
                         .padding(.horizontal, 10).padding(.vertical, 4)
                         .background {
                             if selected {
@@ -646,7 +661,7 @@ struct MenuView: View {
                 HStack(spacing: 6) {
                     BrandMarkView(origin: provider, size: 10)
                     Text(frontPageLabel(provider))
-                        .font(.system(size: 11.5))
+                        .font(.system(size: 12))
                     Spacer()
                     Text(Fmt.compact(value)).font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary)
                 }
@@ -661,6 +676,8 @@ struct MenuView: View {
             }
         }
         .buttonStyle(.plain)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(frontPageLabel(provider)), \(Fmt.compact(value)) tokens. Show providers and models.")
     }
 
     private func usageTokens(for provider: UsageOrigin) -> Int {
@@ -739,7 +756,7 @@ struct MenuView: View {
 
     private func usageChip(title: String, value: String) -> some View {
         VStack(alignment: .leading, spacing: 1) {
-            Text(title).font(.system(size: 9)).foregroundStyle(.secondary)
+            Text(title).font(.system(size: 10)).foregroundStyle(.secondary)
             Text(value).font(.system(size: 13, weight: .semibold, design: .monospaced))
         }
         .padding(.horizontal, 10).padding(.vertical, 7)
@@ -765,10 +782,9 @@ struct MenuView: View {
             periodSelector
             if detail == .providers {
                 VStack(alignment: .leading, spacing: 10) {
-                    providerBlock(.claudeCode)
-                    providerBlock(.codex)
-                    providerBlock(.ollama)
-                    providerBlock(.lmStudio)
+                    let present = UsageOrigin.allCases.filter { store.totals(for: $0, in: period).calls > 0 }
+                    ForEach(present, id: \.rawValue) { providerBlock($0) }
+                    if present.isEmpty { emptyNote("No usage in this period") }
                 }
             } else {
                 sessionsContent
@@ -803,7 +819,8 @@ struct MenuView: View {
                 heatmapContent.padding(.bottom, 14)
             }
             if !isHidden(.performance) {
-                facetLabel("Model performance · medians").padding(.bottom, 7)
+                facetLabel(models.contains { $0.medianTokensPerSecond != nil || $0.medianTimeToFirstTokenSeconds != nil }
+                           ? "Model performance · medians" : "Models · last 28 days").padding(.bottom, 7)
                 if models.isEmpty {
                     emptyNote("No model performance data yet")
                 } else {
@@ -811,7 +828,7 @@ struct MenuView: View {
                         ForEach(models) { summary in
                             HStack(spacing: 8) {
                                 BrandMarkView(origin: summary.provider, size: 10)
-                                Text(summary.model).font(.system(size: 11.5)).lineLimit(1)
+                                Text(summary.model).font(.system(size: 12)).lineLimit(1)
                                 Spacer()
                                 Text(modelPerformanceDetail(summary))
                                     .font(.system(size: 10, design: .monospaced))
@@ -832,7 +849,7 @@ struct MenuView: View {
         if let tps = summary.medianTokensPerSecond { parts.append(String(format: "%.1f tok/s", tps)) }
         if let ttft = summary.medianTimeToFirstTokenSeconds { parts.append(String(format: "%.2fs TTFT", ttft)) }
         if summary.failed > 0 { parts.append("\(summary.failed) failed") }
-        if parts.isEmpty { parts.append("\(summary.calls) calls") }
+        if parts.isEmpty { parts.append("\(summary.calls.formatted()) calls") }
         return parts.joined(separator: " · ")
     }
 
@@ -843,13 +860,24 @@ struct MenuView: View {
                 settingsRow(icon: "link", title: "Connections",
                             subtitle: "Claude · Codex · Ollama · LM Studio", panel: .connections)
                 settingsRow(icon: "menubar.rectangle", title: "Menu bar shows",
-                            subtitle: "Daily tokens · nearest limit %", panel: .menuBar)
+                            subtitle: menuBarSubtitle, panel: .menuBar)
                 settingsRow(icon: "circle.lefthalf.filled", title: "Provider colors",
                             subtitle: "Claude · Codex · Ollama · LM Studio", panel: .colors)
                 settingsRow(icon: "chart.line.uptrend.xyaxis", title: "Usage chart",
                             subtitle: chartIncludeCache ? "Includes cached tokens" : "Fresh tokens only", panel: .chart)
                 settingsRow(icon: "bell", title: "Notifications",
                             subtitle: "Limit thresholds · service status", panel: .notifications)
+                Button { NSApplication.shared.terminate(nil) } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: "power").font(.system(size: 13)).frame(width: 18)
+                        Text("Quit TokenScope").font(.system(size: 13))
+                        Spacer()
+                    }
+                    .foregroundStyle(.red)
+                    .padding(.vertical, 9).padding(.horizontal, 2)
+                    .overlay(alignment: .top) { settingsHairline }
+                }
+                .buttonStyle(.plain)
             }
         }
     }
@@ -860,16 +888,32 @@ struct MenuView: View {
             HStack(spacing: 10) {
                 Image(systemName: icon).font(.system(size: 13)).frame(width: 18)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(title).font(.system(size: 12.5))
+                    Text(title).font(.system(size: 13))
                     Text(subtitle).font(.system(size: 10)).foregroundStyle(.secondary)
                 }
                 Spacer()
-                Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold)).foregroundStyle(.tertiary)
+                Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)).foregroundStyle(.tertiary)
             }
             .padding(.vertical, 9).padding(.horizontal, 2)
-            .overlay(alignment: .top) { Divider().opacity(0.5) }
+            .overlay(alignment: .top) { settingsHairline }
         }
         .buttonStyle(.plain)
+    }
+
+    /// A `Divider()` inside an overlay has no stack axis and drew as a vertical
+    /// line through the whole list; an explicit 0.5 pt rectangle cannot.
+    private var settingsHairline: some View {
+        Rectangle().fill(Color.primary.opacity(0.12)).frame(height: 0.5)
+    }
+
+    /// Root-row subtitle reflects the actual `MenuBarItems` selection.
+    private var menuBarSubtitle: String {
+        let names = [("session", "Claude 5h"), ("weekly", "Claude 7d"),
+                     ("chatgptPrimary", "Codex 5h"), ("chatgptSecondary", "Codex 7d"),
+                     ("tokens", "Daily tokens")]
+        let on = names.filter { listContains(menuBarItemsRaw, $0.0) }.map(\.1)
+        let text = (on.isEmpty ? ["Daily tokens"] : on).joined(separator: " · ")
+        return text + (gaugeStyleRaw == MenuBarRender.GaugeStyle.percent.rawValue ? " · % only" : "")
     }
 
     @ViewBuilder private func settingsDetailFacet(_ panel: SettingsPanel) -> some View {
@@ -885,8 +929,6 @@ struct MenuView: View {
                 lmStudioSourceGroup
             case .menuBar:
                 menuBarGroup
-                Button("Quit TokenScope") { NSApplication.shared.terminate(nil) }
-                    .font(.system(size: 11.5)).foregroundStyle(.red)
             case .colors:
                 providerColorsGroup
             case .chart:
@@ -913,7 +955,7 @@ struct MenuView: View {
         Button(action: action) {
             HStack(spacing: 6) {
                 Image(systemName: "chevron.left").font(.system(size: 10, weight: .semibold))
-                Text(title).font(.system(size: 12.5, weight: .semibold))
+                Text(title).font(.system(size: 13, weight: .semibold))
             }
         }
         .buttonStyle(.plain)
@@ -924,7 +966,7 @@ struct MenuView: View {
         Text(title.uppercased())
             .font(.system(size: 10, weight: .semibold))
             .tracking(0.5)
-            .foregroundStyle(.tertiary)
+            .foregroundStyle(.secondary)
     }
 
     // MARK: - Collapsible / hideable section plumbing
@@ -954,7 +996,7 @@ struct MenuView: View {
                 Button { withAnimation(.easeInOut(duration: 0.18)) { toggleCollapsed(s) } } label: {
                     HStack(spacing: 5) {
                         Image(systemName: "chevron.right")
-                            .font(.system(size: 9, weight: .semibold))
+                            .font(.system(size: 10, weight: .semibold))
                             .foregroundStyle(.secondary)
                             .rotationEffect(.degrees(collapsed ? 0 : 90))
                             .frame(width: 10)
@@ -1021,7 +1063,7 @@ struct MenuView: View {
                     HStack(spacing: 6) {
                         Image(systemName: "link").font(.system(size: 10))
                         Text("Connect claude.ai to track session & weekly limits")
-                            .font(.system(size: 11.5))
+                            .font(.system(size: 12))
                     }
                 }
                 .buttonStyle(.plain)
@@ -1066,7 +1108,7 @@ struct MenuView: View {
                     HStack(spacing: 6) {
                         Image(systemName: codexUsesCookie ? "link" : "gearshape").font(.system(size: 10))
                         Text(codexUsesCookie ? "Connect ChatGPT to track Codex limits"
-                                             : "Enable Codex tracking in Settings").font(.system(size: 11.5))
+                                             : "Enable Codex tracking in Settings").font(.system(size: 12))
                     }
                 }
                 .buttonStyle(.plain).foregroundStyle(.blue)
@@ -1110,7 +1152,7 @@ struct MenuView: View {
         let color = LimitsManager.color(forPercent: w.utilization)
         return VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: 6) {
-                Text(w.label).font(.system(size: 11.5, weight: .medium))
+                Text(w.label).font(.system(size: 12, weight: .medium))
                 Spacer()
                 if let reset = w.resetsAt {
                     Text("resets \(Self.untilString(reset))")
@@ -1118,7 +1160,7 @@ struct MenuView: View {
                         .foregroundStyle(.secondary)
                 }
                 Text("\(Int(w.utilization.rounded()))%")
-                    .font(.system(size: 11.5, weight: .semibold))
+                    .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(color)
                     .monospacedDigit()
             }
@@ -1138,7 +1180,7 @@ struct MenuView: View {
                 HStack(spacing: 7) {
                     Circle().fill(Color.gray.opacity(0.4)).frame(width: 7, height: 7)
                     Text("Idle — no call in flight")
-                        .font(.system(size: 11.5)).foregroundStyle(.secondary)
+                        .font(.system(size: 12)).foregroundStyle(.secondary)
                 }
             }
             ForEach(store.liveCalls) { c in
@@ -1148,7 +1190,7 @@ struct MenuView: View {
                     VStack(alignment: .leading, spacing: 0) {
                         Text(c.model).font(.system(size: 12, weight: .medium)).lineLimit(1)
                         if c.operation != .unknown {
-                            Text(operationLabel(c.operation)).font(.system(size: 9.5)).foregroundStyle(.secondary)
+                            Text(operationLabel(c.operation)).font(.system(size: 10)).foregroundStyle(.secondary)
                         }
                     }
                     Spacer()
@@ -1159,11 +1201,11 @@ struct MenuView: View {
             ForEach(store.loadedModels) { m in
                 HStack(spacing: 7) {
                     BrandMarkView(origin: m.provider, size: 11)
-                    Image(systemName: "memorychip").font(.system(size: 9)).foregroundStyle(.green)
+                    Image(systemName: "memorychip").font(.system(size: 10)).foregroundStyle(.green)
                     VStack(alignment: .leading, spacing: 0) {
                         Text(m.name).font(.system(size: 11)).lineLimit(1)
                         Text(loadedModelDetail(m))
-                            .font(.system(size: 9.5)).foregroundStyle(.secondary).lineLimit(1)
+                            .font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1)
                     }
                 }
             }
@@ -1191,22 +1233,24 @@ struct MenuView: View {
             ForEach(recent) { e in
                 HStack(spacing: 7) {
                     Text(when(e.timestamp))
-                        .font(.system(size: 10.5)).foregroundStyle(.secondary).monospacedDigit()
+                        .font(.system(size: 11)).foregroundStyle(.secondary).monospacedDigit()
                     BrandMarkView(origin: e.provider, size: 12)
                     if e.status == .failed {
                         Image(systemName: "exclamationmark.triangle.fill")
-                            .font(.system(size: 9)).foregroundStyle(.orange)
+                            .font(.system(size: 10)).foregroundStyle(.orange)
                     }
                     VStack(alignment: .leading, spacing: 0) {
-                        Text(e.model).font(.system(size: 11.5)).lineLimit(1)
+                        Text(e.model).font(.system(size: 12)).lineLimit(1)
                         if e.operation != .unknown {
-                            Text(operationLabel(e.operation)).font(.system(size: 9)).foregroundStyle(.secondary)
+                            Text(operationLabel(e.operation)).font(.system(size: 10)).foregroundStyle(.secondary)
                         }
                     }
                     Spacer()
-                    Text(callDetail(e)).font(.system(size: 10.5)).monospacedDigit()
+                    Text(callDetail(e)).font(.system(size: 11)).monospacedDigit()
                 }
                 .help(callHelp(e))
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel(callAccessibility(e))
             }
         }
     }
@@ -1223,6 +1267,16 @@ struct MenuView: View {
             return "tokens unavailable\(performance)"
         }
         return "↑ \(Fmt.compact(e.inputTokens))\(cache)  ↓ \(accuracyPrefix(e.tokenAccuracy))\(Fmt.compact(e.outputTokens))\(performance)"
+    }
+
+    private func callAccessibility(_ e: UsageEvent) -> String {
+        let head = "\(e.provider.displayName) \(e.model) at \(Fmt.time.string(from: e.timestamp))"
+        if e.status == .failed { return "\(head), failed" + (e.httpStatus.map { " with status \($0)" } ?? "") }
+        if e.tokenAccuracy == .unknown && e.inputTokens == 0 && e.outputTokens == 0 {
+            return "\(head), token counts unavailable"
+        }
+        return "\(head), \(Fmt.compact(e.inputTokens)) input tokens, "
+            + "\(accuracyPrefix(e.tokenAccuracy).isEmpty ? "" : "about ")\(Fmt.compact(e.outputTokens)) output tokens"
     }
 
     private func callHelp(_ e: UsageEvent) -> String {
@@ -1270,7 +1324,7 @@ struct MenuView: View {
                 Spacer()
             }
             Text("Local tokens observed on this Mac: Claude, Codex, Ollama, and LM Studio (excludes web/desktop ChatGPT and claude.ai).")
-                .font(.system(size: 9.5)).foregroundStyle(.tertiary)
+                .font(.system(size: 10)).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             section(.chart) { chartBlock }
             section(.providers) {
@@ -1295,7 +1349,7 @@ struct MenuView: View {
             VStack(alignment: .leading, spacing: 8) {
                 ForEach(summaries) { summary in performanceRow(summary) }
                 Text("Medians use only calls where the runtime reported that metric. ~ means a streamed count was estimated before final usage arrived.")
-                    .font(.system(size: 9.5)).foregroundStyle(.secondary)
+                    .font(.system(size: 10)).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -1307,7 +1361,7 @@ struct MenuView: View {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 5) {
                     Text(summary.provider.displayName).font(.system(size: 12, weight: .medium))
-                    Text("\(summary.calls) calls").font(.system(size: 10.5)).foregroundStyle(.secondary)
+                    Text("\(summary.calls) calls").font(.system(size: 11)).foregroundStyle(.secondary)
                 }
                 HStack(spacing: 8) {
                     // fixedSize per metric: without it a tight row wraps
@@ -1322,7 +1376,7 @@ struct MenuView: View {
                         Text(String(format: "%.1fs duration", duration)).fixedSize()
                     }
                 }
-                .font(.system(size: 10.5)).foregroundStyle(.secondary).monospacedDigit()
+                .font(.system(size: 11)).foregroundStyle(.secondary).monospacedDigit()
             }
             Spacer()
             VStack(alignment: .trailing, spacing: 1) {
@@ -1394,6 +1448,7 @@ struct MenuView: View {
                     }
                     .frame(maxWidth: .infinity)
                     .frame(height: height, alignment: .bottom)
+                    .opacity(isCurrentSlot(d, now: now) ? 0.5 : 1)   // partial slot, still filling
                     .help(chartHelp(d))
                 }
             }
@@ -1440,11 +1495,37 @@ struct MenuView: View {
             usageBarPlot(bars, height: 42)
                 .padding(.top, 4)   // keep the tallest bar clear of the header pills
             HStack {
-                Text(leadingEdgeLabel(bars)).font(.system(size: 9)).foregroundStyle(.secondary)
+                Text(leadingEdgeLabel(bars)).font(.system(size: 10)).foregroundStyle(.secondary)
                 Spacer()
-                Text(trailingEdgeLabel(bars)).font(.system(size: 9)).foregroundStyle(.secondary)
+                Text(trailingEdgeLabel(bars)).font(.system(size: 10)).foregroundStyle(.secondary)
             }
         }
+    }
+
+    private func peakDateLabel(_ day: Date) -> String {
+        period == .today ? Self.hourFmt.string(from: day) : Self.shortDayFmt.string(from: day)
+    }
+
+    /// Spoken summary for the bar chart (the bars themselves are decorative).
+    private func chartSummary(_ bars: [DayStat]) -> String {
+        let total = bars.reduce(0) { $0 + $1.total }
+        guard total > 0, let peak = bars.max(by: { $0.total < $1.total }) else {
+            return "Tokens \(period == .today ? "per hour" : "per day"): no usage in this period"
+        }
+        return "Tokens \(period == .today ? "per hour" : "per day") over \(period.label): "
+            + "\(Fmt.compact(total)) in total, peak \(Fmt.compact(peak.total)) at \(peakDateLabel(peak.day))"
+    }
+
+    /// Whether this slot is the still-filling current hour/day.
+    private func isCurrentSlot(_ d: DayStat, now: Date) -> Bool {
+        if period == .today { return d.day <= now && now < d.day.addingTimeInterval(3600) }
+        return Calendar.current.isDate(d.day, inSameDayAs: now)
+    }
+
+    /// Origins with any usage in the selected period (regardless of the
+    /// front-page visibility switches) — drives whether Stacked/Grouped matters.
+    private var providersWithData: [UsageOrigin] {
+        UsageOrigin.allCases.filter { usageTokens(for: $0) > 0 }
     }
 
     private func trailingEdgeLabel(_ bars: [DayStat]) -> String {
@@ -1555,13 +1636,14 @@ struct MenuView: View {
                     Text(m.model).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
                     Spacer()
                     Text(modelDetail(m.totals))
+                        .help(m.totals.estimated > 0 ? "~ means some calls have estimated output tokens; the figure is a floor." : "")
                         .font(.system(size: 11)).foregroundStyle(.secondary).monospacedDigit().fixedSize()
                 }
                 .padding(.leading, 17)
             }
             if models.count > shown.count {
                 Text("+ \(models.count - shown.count) more models")
-                    .font(.system(size: 10.5)).foregroundStyle(.secondary).padding(.leading, 17)
+                    .font(.system(size: 11)).foregroundStyle(.secondary).padding(.leading, 17)
             }
         }
     }
@@ -1576,7 +1658,7 @@ struct MenuView: View {
     private func modelDetail(_ t: Totals) -> String {
         if t.unmetered == t.calls { return "no token data · \(calls(t.calls))" }
         let unmetered = t.unmetered > 0 ? " · \(t.unmetered) unmetered" : ""
-        return "↑ \(Fmt.compact(t.input))  ↓ \(Fmt.compact(t.output))  · \(calls(t.calls))\(unmetered)"
+        return "↑ \(Fmt.compact(t.input))  ↓ \(t.estimated > 0 ? "~" : "")\(Fmt.compact(t.output))  · \(calls(t.calls))\(unmetered)"
     }
 
     /// Provider header, two lines: name + call count, then the metrics on their
@@ -1624,19 +1706,37 @@ struct MenuView: View {
                         }
                     }
                 }
-                .font(.system(size: 11.5)).monospacedDigit()
+                .font(.system(size: 12)).monospacedDigit()
                 .padding(.leading, 20)
             }
         }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(providerRowAccessibility(p, t))
+    }
+
+    private func providerRowAccessibility(_ p: UsageOrigin, _ t: Totals) -> String {
+        if t.calls == 0 { return "\(p.displayName): no usage" }
+        if t.unmetered == t.calls { return "\(p.displayName): \(calls(t.calls)), token counts unavailable" }
+        var parts = ["\(p.displayName): \(calls(t.calls))", "\(Fmt.compact(t.input)) input tokens"]
+        if t.cacheRead > 0 { parts.append("\(Fmt.compact(t.cacheRead)) cache read") }
+        parts.append("\(t.estimated > 0 ? "about " : "")\(Fmt.compact(t.output)) output tokens")
+        if t.reasoning > 0 { parts.append("\(Fmt.compact(t.reasoning)) reasoning") }
+        return parts.joined(separator: ", ")
+    }
+
+    /// Tokens a session row shows and is ranked by (cache follows the chart setting).
+    private func sessionTokens(_ s: SessionAgg) -> Int {
+        s.totals.input + s.totals.output
+            + (chartIncludeCache ? s.totals.cacheRead + s.totals.cacheCreate : 0)
     }
 
     @ViewBuilder private var sessionsContent: some View {
-        let all = store.sessions(in: period)
+        let all = store.sessions(in: period, includeCache: chartIncludeCache)
         let filtered = sessionOriginFilter.origin.map { origin in
             all.filter { $0.provider == origin }
         } ?? all
         let sessions = Array(filtered.prefix(6))
-        VStack(alignment: .leading, spacing: 5) {
+        VStack(alignment: .leading, spacing: 6) {
             sessionOriginFilterBar
             if sessions.isEmpty {
                 emptyNote(sessionOriginFilter == .all
@@ -1644,23 +1744,46 @@ struct MenuView: View {
                     : "No \(sessionOriginFilter.label) sessions in this period")
             }
             ForEach(sessions) { s in
+                let unmetered = s.totals.unmetered == s.totals.calls
                 HStack(alignment: .top, spacing: 7) {
                     Circle().fill(s.isActive ? Color.green : Color.gray.opacity(0.35))
-                        .frame(width: 7, height: 7).padding(.top, 4)
+                        .frame(width: 7, height: 7).padding(.top, 5)
                     VStack(alignment: .leading, spacing: 1) {
-                        Text(s.title).font(.system(size: 12)).lineLimit(1)
-                        Text(sessionDetail(s))
-                            .font(.system(size: 10.5)).foregroundStyle(.secondary).monospacedDigit()
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            Text(s.title).font(.system(size: 13)).lineLimit(1).truncationMode(.tail)
+                            Spacer(minLength: 4)
+                            Text(unmetered ? "—" : Fmt.compact(sessionTokens(s)))
+                                .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                                .fixedSize()
+                        }
+                        Text([s.project, relativeTime(s.lastActivity)].compactMap { $0 }.joined(separator: " · "))
+                            .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
                     }
-                    Spacer()
-                    Text(when(s.lastActivity)).font(.system(size: 10.5)).foregroundStyle(.secondary)
                 }
+                .help(sessionDetail(s))
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel(sessionAccessibility(s, unmetered: unmetered))
             }
             if filtered.count > sessions.count {
                 Text("+ \(filtered.count - sessions.count) more sessions")
-                    .font(.system(size: 10.5)).foregroundStyle(.secondary).padding(.leading, 14)
+                    .font(.system(size: 11)).foregroundStyle(.secondary).padding(.leading, 14)
             }
         }
+    }
+
+    private static let relativeFmt: RelativeDateTimeFormatter = {
+        let f = RelativeDateTimeFormatter(); f.unitsStyle = .abbreviated; return f
+    }()
+
+    private func relativeTime(_ d: Date) -> String {
+        Date().timeIntervalSince(d) < 60 ? "just now"
+            : Self.relativeFmt.localizedString(for: d, relativeTo: Date())
+    }
+
+    private func sessionAccessibility(_ s: SessionAgg, unmetered: Bool) -> String {
+        let size = unmetered ? "token counts unavailable" : "\(Fmt.compact(sessionTokens(s))) tokens"
+        let project = s.project.map { ", project \($0)" } ?? ""
+        return "\(s.title), \(size)\(project), last active \(relativeTime(s.lastActivity))\(s.isActive ? ", active now" : "")"
     }
 
     private var sessionOriginFilterBar: some View {
@@ -1686,16 +1809,14 @@ struct MenuView: View {
         }
     }
 
+    /// Tooltip detail for a session row: models, call count and the in/out split.
     private func sessionDetail(_ s: SessionAgg) -> String {
         var parts: [String] = []
-        if let p = s.project { parts.append(p) }
         if !s.models.isEmpty {
-            let models = s.models.sorted()
-            parts.append(models.count <= 2 ? models.joined(separator: ", ") : "\(models.count) models")
+            parts.append(s.models.sorted().joined(separator: ", "))
         }
         parts.append(calls(s.totals.calls))
         if s.totals.unmetered == s.totals.calls {
-            // Metadata-only session (Ollama Desktop) — no fabricated "↑ 0 ↓ 0".
             parts.append("no token data")
         } else {
             parts.append("↑ \(Fmt.compact(s.totals.input))")
@@ -1735,16 +1856,27 @@ struct MenuView: View {
                     }
                 }
                 HStack(spacing: 5) {
-                    ForEach(UsageOrigin.allCases, id: \.rawValue) { origin in
+                    ForEach(UsageOrigin.allCases.filter { o in cells.contains { $0.providers[o, default: 0] > 0 } },
+                            id: \.rawValue) { origin in
                         BrandMarkView(origin: origin, size: 11)
-                        Text(origin.displayName).font(.system(size: 9.5)).foregroundStyle(.secondary)
+                        Text(origin.displayName).font(.system(size: 10)).foregroundStyle(.secondary)
                     }
-                    Text("· color mixes sources by share · more usage = stronger")
-                        .font(.system(size: 9.5)).foregroundStyle(.secondary)
+                    Text("· hue = source mix · depth = volume")
+                        .font(.system(size: 10)).foregroundStyle(.secondary)
                 }
                 .padding(.top, 2)
             }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(heatmapSummary(cells))
         }
+    }
+
+    private func heatmapSummary(_ cells: [DayStat]) -> String {
+        let active = cells.filter { $0.total > 0 }
+        guard let busiest = active.max(by: { $0.total < $1.total }) else {
+            return "Activity heatmap, last 6 months: no usage"
+        }
+        return "Activity heatmap, last 6 months: \(active.count) active days, busiest \(Self.dayFmt.string(from: busiest.day)) with \(Fmt.compact(busiest.total)) tokens"
     }
 
     private func monthLabels(cells: [DayStat], weeks: Int) -> some View {
@@ -1763,7 +1895,7 @@ struct MenuView: View {
         }
         return ZStack(alignment: .topLeading) {
             ForEach(labels, id: \.week) { l in
-                Text(l.text).font(.system(size: 9)).foregroundStyle(.secondary)
+                Text(l.text).font(.system(size: 10)).foregroundStyle(.secondary)
                     .offset(x: CGFloat(l.week) * Self.heatStride)
             }
         }
@@ -1845,7 +1977,7 @@ struct MenuView: View {
             if limits.connected {
                 HStack(spacing: 6) {
                     Image(systemName: "checkmark.circle.fill").foregroundStyle(.green).font(.system(size: 11))
-                    Text("Connected").font(.system(size: 11.5))
+                    Text("Connected").font(.system(size: 12))
                     if let err = limits.errorMessage {
                         Text("· \(err)").font(.system(size: 11)).foregroundStyle(.orange).lineLimit(1)
                     }
@@ -1862,7 +1994,7 @@ struct MenuView: View {
                     .disabled(cookieDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
             Text("Stored locally in app preferences, sent only to claude.ai. Unofficial endpoint; may change.")
-                .font(.system(size: 9.5)).foregroundStyle(.secondary)
+                .font(.system(size: 10)).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
     }
@@ -1895,8 +2027,8 @@ struct MenuView: View {
             }
         } label: {
             HStack(spacing: 4) {
-                Text(label).font(.system(size: 10.5, weight: selected ? .semibold : .regular))
-                if let suffix { Text(suffix).font(.system(size: 9)).foregroundStyle(.secondary) }
+                Text(label).font(.system(size: 11, weight: selected ? .semibold : .regular))
+                if let suffix { Text(suffix).font(.system(size: 10)).foregroundStyle(.secondary) }
             }
             .padding(.horizontal, 8).padding(.vertical, 3)
             .background(RoundedRectangle(cornerRadius: 6, style: .continuous)
@@ -1917,7 +2049,7 @@ struct MenuView: View {
         if chatGPTLimits.connected {
             HStack(spacing: 6) {
                 Image(systemName: "checkmark.circle.fill").foregroundStyle(.green).font(.system(size: 11))
-                Text("Connected").font(.system(size: 11.5))
+                Text("Connected").font(.system(size: 12))
                 if let error = chatGPTLimits.errorMessage {
                     Text("· \(error)").font(.system(size: 11)).foregroundStyle(.orange).lineLimit(1)
                 }
@@ -1933,26 +2065,26 @@ struct MenuView: View {
                 .disabled(chatGPTCookieDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
         Text("Stored locally in app preferences, sent only to chatgpt.com. Unofficial endpoint; may change.")
-            .font(.system(size: 9.5)).foregroundStyle(.secondary)
+            .font(.system(size: 10)).foregroundStyle(.secondary)
             .fixedSize(horizontal: false, vertical: true)
         Text("Local Codex session tokens continue to be tracked from ~/.codex/sessions; this choice only changes the limits source.")
-            .font(.system(size: 9.5)).foregroundStyle(.secondary)
+            .font(.system(size: 10)).foregroundStyle(.secondary)
             .fixedSize(horizontal: false, vertical: true)
     }
 
     @ViewBuilder private var codexLocalConfig: some View {
         HStack(spacing: 6) {
             Image(systemName: "checkmark.circle.fill").foregroundStyle(.green).font(.system(size: 11))
-            Text("Active — reading local sessions").font(.system(size: 11.5))
+            Text("Active — reading local sessions").font(.system(size: 12))
         }
         Text("Reads only token_count telemetry in ~/.codex/sessions. Prompts, replies, and tool data are not stored by TokenScope.")
-            .font(.system(size: 9.5)).foregroundStyle(.secondary)
+            .font(.system(size: 10)).foregroundStyle(.secondary)
             .fixedSize(horizontal: false, vertical: true)
         HStack(alignment: .top, spacing: 6) {
             Image(systemName: "exclamationmark.triangle.fill")
                 .font(.system(size: 10)).foregroundStyle(.orange)
             Text("Only updates while Codex is running on this Mac — it won't include ChatGPT/Codex usage from the web or other devices. Use the Cookie method for comprehensive, always-current tracking.")
-                .font(.system(size: 9.5)).foregroundStyle(.secondary)
+                .font(.system(size: 10)).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
         .help("Switch to the Cookie method above for comprehensive, always-current Codex tracking.")
@@ -1984,7 +2116,7 @@ struct MenuView: View {
             runtimeHealthRow(.lmStudio)
             if store.runtimeHealth[.lmStudio]?.state == .unavailable {
                 Text("Install LM Studio and its command-line tool (lms) to enable tracking.")
-                    .font(.system(size: 9.5)).foregroundStyle(.secondary)
+                    .font(.system(size: 10)).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -1995,10 +2127,10 @@ struct MenuView: View {
         return VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 6) {
                 Circle().fill(runtimeHealthColor(health)).frame(width: 7, height: 7)
-                Text(runtimeHealthLabel(health)).font(.system(size: 11.5))
+                Text(runtimeHealthLabel(health)).font(.system(size: 12))
                 if let version = health.version, !version.isEmpty {
                     Text(runtimeVersionLabel(health.provider, version))
-                        .font(.system(size: 10.5)).foregroundStyle(.secondary)
+                        .font(.system(size: 11)).foregroundStyle(.secondary)
                 }
                 Spacer()
             }
@@ -2007,9 +2139,9 @@ struct MenuView: View {
                 if let last = health.lastEvent { Text("· last event \(when(last))") }
                 else if let last = health.lastSuccess { Text("· checked \(when(last))") }
             }
-            .font(.system(size: 9.5)).foregroundStyle(.secondary)
+            .font(.system(size: 10)).foregroundStyle(.secondary)
             if let error = health.lastError, !error.isEmpty {
-                Text(error).font(.system(size: 9.5)).foregroundStyle(.orange).lineLimit(2)
+                Text(error).font(.system(size: 10)).foregroundStyle(.orange).lineLimit(2)
             }
         }
     }
@@ -2054,55 +2186,86 @@ struct MenuView: View {
 
     private var menuBarGroup: some View {
         VStack(alignment: .leading, spacing: 5) {
-            sectionTitle("Menu bar shows")
             Toggle(isOn: menuBarBinding("session")) {
-                Text("Claude session limit %  ").font(.system(size: 11.5))
-                + Text("(5h, needs claude.ai)").font(.system(size: 9.5)).foregroundColor(.secondary)
+                Text("Claude session limit %  ").font(.system(size: 12))
+                + Text("(5h, needs claude.ai)").font(.system(size: 10)).foregroundColor(.secondary)
             }
             Toggle(isOn: menuBarBinding("weekly")) {
-                Text("Claude weekly limit %  ").font(.system(size: 11.5))
-                + Text("(7d, needs claude.ai)").font(.system(size: 9.5)).foregroundColor(.secondary)
+                Text("Claude weekly limit %  ").font(.system(size: 12))
+                + Text("(7d, needs claude.ai)").font(.system(size: 10)).foregroundColor(.secondary)
             }
             Toggle(isOn: menuBarBinding("chatgptPrimary")) {
-                Text("Codex session limit %  ").font(.system(size: 11.5))
-                + Text("(5h)").font(.system(size: 9.5)).foregroundColor(.secondary)
+                Text("Codex session limit %  ").font(.system(size: 12))
+                + Text("(5h)").font(.system(size: 10)).foregroundColor(.secondary)
             }
             Toggle(isOn: menuBarBinding("chatgptSecondary")) {
-                Text("Codex weekly limit %  ").font(.system(size: 11.5))
-                + Text("(7d)").font(.system(size: 9.5)).foregroundColor(.secondary)
+                Text("Codex weekly limit %  ").font(.system(size: 12))
+                + Text("(7d)").font(.system(size: 10)).foregroundColor(.secondary)
             }
             Toggle(isOn: menuBarBinding("tokens")) {
-                Text("Daily token count").font(.system(size: 11.5))
+                Text("Daily token count").font(.system(size: 12))
             }
-            Text("Limit % is colored green / yellow / red by how close it is to the cap.")
-                .font(.system(size: 9.5)).foregroundStyle(.secondary)
+            Text("Limit % is colored green / amber / red by how close it is to the cap. Gray means the reading is stale.")
+                .font(.system(size: 10)).foregroundStyle(.secondary)
+            HStack(spacing: 6) {
+                Text("Gauge style").font(.system(size: 12))
+                chartPill("Dial + %", selected: gaugeStyleRaw != MenuBarRender.GaugeStyle.percent.rawValue,
+                          help: "Dial, brand mark and percentage") {
+                    gaugeStyleRaw = MenuBarRender.GaugeStyle.dial.rawValue
+                }
+                chartPill("Percent only", selected: gaugeStyleRaw == MenuBarRender.GaugeStyle.percent.rawValue,
+                          help: "Brand mark and a colored percentage, no dial") {
+                    gaugeStyleRaw = MenuBarRender.GaugeStyle.percent.rawValue
+                }
+            }
+            .padding(.top, 4)
         }
         .toggleStyle(.checkbox).controlSize(.small)
     }
 
     private var usageChartGroup: some View {
         VStack(alignment: .leading, spacing: 5) {
-            sectionTitle("Usage chart")
             Toggle("Include cached tokens in chart & heatmap", isOn: $chartIncludeCache)
-                .font(.system(size: 11.5))
+                .font(.system(size: 12))
                 .toggleStyle(.checkbox).controlSize(.small)
             Text("Cache reads/writes are context the model actually processed each call and usually dwarf fresh input. Off = fresh input + output only.")
-                .font(.system(size: 9.5)).foregroundStyle(.secondary)
+                .font(.system(size: 10)).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
+            // Plain pills (not Picker/Toggle): AppKit mini controls misreport width
+            // in the popup and render as placeholders in snapshots.
+            HStack(spacing: 6) {
+                Text("Chart").font(.system(size: 12))
+                chartPill("Bars", selected: chartModeRaw == "bar",
+                          help: "Per-slot provider breakdown") { chartModeRaw = "bar" }
+                chartPill("Line", selected: chartModeRaw != "bar",
+                          help: "Smoothed total over the period") { chartModeRaw = "line" }
+                Spacer()
+                chartPill("Hide weekends", selected: hideWeekends,
+                          help: "Drop Saturdays and Sundays from multi-day charts") { hideWeekends.toggle() }
+            }
+            .padding(.top, 4)
+            if chartModeRaw == "bar", providersWithData.count >= 2 {
+                HStack(spacing: 6) {
+                    Text("Bars").font(.system(size: 12))
+                    chartPill("Stacked", selected: barStyleRaw != "grouped",
+                              help: "One bar per slot, providers stacked") { barStyleRaw = "stacked" }
+                    chartPill("Grouped", selected: barStyleRaw == "grouped",
+                              help: "Side-by-side mini-bars per provider") { barStyleRaw = "grouped" }
+                }
+            }
         }
     }
 
     private var providerColorsGroup: some View {
         VStack(alignment: .leading, spacing: 7) {
             HStack {
-                sectionTitle("Provider colors")
                 Spacer()
                 Button("Reset") { palette.resetAll(); hexDraft = [:] }
                     .font(.system(size: 11)).disabled(palette.isDefault)
             }
             ForEach(UsageOrigin.allCases, id: \.rawValue) { o in providerColorRow(o) }
             Text("Used for the brand marks, the Usage bar chart, the History heatmap (mixed-usage days blend these by token share), and the menu-bar gauges. Tap a swatch or type a hex code.")
-                .font(.system(size: 9.5)).foregroundStyle(.secondary)
+                .font(.system(size: 10)).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
     }
@@ -2110,7 +2273,7 @@ struct MenuView: View {
     private func providerColorRow(_ o: UsageOrigin) -> some View {
         HStack(spacing: 6) {
             BrandMarkView(origin: o, size: 15)
-            Text(o.displayName).font(.system(size: 11.5)).frame(width: 44, alignment: .leading)
+            Text(o.displayName).font(.system(size: 12)).frame(width: 64, alignment: .leading)
             ForEach(Self.presetSwatches, id: \.self) { hex in swatchButton(hex, for: o) }
             Spacer(minLength: 6)
             TextField("#RRGGBB", text: hexBinding(o))
@@ -2142,12 +2305,12 @@ struct MenuView: View {
                 Toggle(isOn: Binding(get: { !isOriginHidden(o) }, set: { _ in toggleOriginHidden(o) })) {
                     HStack(spacing: 5) {
                         BrandMarkView(origin: o, size: 11)
-                        Text(frontPageLabel(o)).font(.system(size: 11.5))
+                        Text(frontPageLabel(o)).font(.system(size: 12))
                     }
                 }
             }
             Text("Runtimes with no usage in the selected period are hidden regardless. The headline total always counts every runtime.")
-                .font(.system(size: 9.5)).foregroundStyle(.tertiary)
+                .font(.system(size: 10)).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
         .toggleStyle(.checkbox).controlSize(.small)
@@ -2158,8 +2321,8 @@ struct MenuView: View {
             sectionTitle("Show sections")
             ForEach(AppSection.allCases) { s in
                 Toggle(isOn: Binding(get: { !isHidden(s) }, set: { _ in toggleHidden(s) })) {
-                    Text("\(s.title)  ").font(.system(size: 11.5))
-                    + Text(tabFor(s).title).font(.system(size: 9.5)).foregroundColor(.secondary)
+                    Text("\(s.title)  ").font(.system(size: 12))
+                    + Text(tabFor(s).title).font(.system(size: 10)).foregroundColor(.secondary)
                 }
             }
         }
@@ -2179,7 +2342,7 @@ struct MenuView: View {
             Toggle("OpenAI service status changes",
                    isOn: Binding(get: { openAIStatus.notificationsEnabled }, set: { openAIStatus.setNotifications($0) }))
         }
-        .toggleStyle(.checkbox).controlSize(.small).font(.system(size: 11.5))
+        .toggleStyle(.checkbox).controlSize(.small).font(.system(size: 12))
     }
 
     // A spread of presets so each provider can be set to a distinct hue with one
@@ -2236,7 +2399,7 @@ struct MenuView: View {
         if !service.incidents.isEmpty || !service.degraded.isEmpty {
             ForEach(service.incidents.prefix(2)) { inc in
                 Text("⚠︎ \(service.service.displayName): \(inc.name)")
-                    .font(.system(size: 10.5)).foregroundStyle(.orange).lineLimit(1)
+                    .font(.system(size: 11)).foregroundStyle(.orange).lineLimit(1)
             }
             ForEach(service.degraded.prefix(3)) { component in
                 Text("• \(service.service.displayName) \(component.name): \(component.status.replacingOccurrences(of: "_", with: " "))")
@@ -2254,8 +2417,8 @@ struct MenuView: View {
             HStack(spacing: 6) {
                 Circle().fill(service.color).frame(width: 7, height: 7)
                 Text(service.allOperational ? "\(service.service.displayName): operational" : service.summary)
-                    .font(.system(size: 10.5)).lineLimit(1)
-                Image(systemName: "arrow.up.forward").font(.system(size: 8, weight: .semibold))
+                    .font(.system(size: 11)).lineLimit(1)
+                Image(systemName: "arrow.up.forward").font(.system(size: 10, weight: .semibold))
             }
             .foregroundStyle(.secondary)
             .contentShape(Rectangle())

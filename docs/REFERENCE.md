@@ -859,17 +859,17 @@ use a 150 ms ease-in-out animation and become immediate with Reduce Motion.
   with it. (They previously could not: the pair was hardcoded while the headline
   summed all four.) Origins with no usage in the period are omitted rather than
   holding an empty bar open, matching `providerTotalChip`'s `calls > 0` rule.
-- **Tokens over time** chart with a **Bars / Line** toggle (`UsageChartMode`, default
-  **bar**): per-**hour** for Today and per-**day** otherwise; `· incl. cache` in the
-  facet header when `ChartIncludeCache` is on.
-  - **Bars** (default): per-slot provider bars — **Stacked** or **Grouped**
-    (`BarChartStyle`), with **Hide weekends** on multi-day periods, an overlaid
-    trendline, and a per-slot `.help` breakdown. This is the richer view; its
-    drawing (`usageBarPlot`/`chartBars`) is shared with the legacy usage tab.
-  - **Line**: the smoothed sparkline with a computed peak annotation. The
-    Stacked/Grouped/Hide-weekends pills hide in this mode.
+- **Tokens over time** chart (`UsageChartMode`, default **bar**): per-**hour** for Today
+  and per-**day** otherwise; `· incl. cache` in the facet header when `ChartIncludeCache`
+  is on. The Bars/Line, Stacked/Grouped and Hide-weekends switches live in **Settings →
+  Usage chart** (plain pills; Stacked/Grouped only when ≥ 2 providers have data in the
+  period). The plot is ~85 pt tall with one provider, shrinking to a 49 pt floor as
+  provider bars take facet height (the chip row must never clip). The slot row shows
+  edge labels plus `peak <value> · <date>` (10 pt `.secondary`); the current, partial
+  hour/day bar is drawn at 50% opacity; the bar plot carries a spoken summary label.
+  With one provider the full-width bar collapses to a one-line legend.
 - **Provider/model drill-in**: one `providerRow` per provider (Claude, Codex, Ollama, LM
-  Studio), **two lines each**: name + call count on the first line (name at natural
+  Studio), omitting providers with no calls in the period, **two lines each**: name + call count on the first line (name at natural
   width — never a fixed column, which split "LM Studio"), metrics on their own indented
   line (`↑in +cache ↓out · reasoning`, every `Text` `fixedSize()`d so wide numbers can
   never wrap mid-word). Then up to **5** per-model rows (`+ N more models` beyond that).
@@ -880,8 +880,12 @@ use a 150 ms ease-in-out animation and become immediate with Reduce Motion.
   never fabricates a `↑ 0 ↓ 0`. (Same rule `callDetail` applies in Latest calls.)
 - Bottom chips show fresh tokens, cache tokens, and the top attributed project.
 - **Session drill-in**: an origin filter pill row (All / Claude / Codex / Ollama / LM Studio,
-  `SessionOriginFilter`), then up to **6** sessions (`+ N more`). Green dot = active in
-  the last **15 min**; titles are Claude Code's `/resume` names where available.
+  `SessionOriginFilter`), then up to **6** sessions (`+ N more`), **ranked by the tokens
+  shown** (`UsageStore.sessions(in:includeCache:)`, cache follows `ChartIncludeCache`;
+  ties by recency). Row: title (tail-truncated) + total (12 pt semibold mono, `fixedSize`)
+  / `project · relative time`; models and call count are in `.help`. Title: AI title →
+  summary (not "This session is being continued…") → `<project> · <start HH:mm>`, never a
+  bare session id. Green dot = active in the last **15 min**.
 
 ### 9.6 History facet
 - **Last 6 months**: a `26×7` heatmap (`weeks = 26`), 13 pt cells, 2 pt gaps, month
@@ -889,7 +893,7 @@ use a 150 ms ease-in-out animation and become immediate with Reduce Motion.
   exact split. Cell **hue** = OKLab `blend(...)` weighted by each provider's share;
   **opacity** = `0.32 + 0.68·√(day/maxInWindow)` (0.32 floor for any non-zero day, 1.0
   at the busiest day). Zero days and future days render as faint gray / clear.
-- **Model performance**: up to five models ranked by observed calls. The shared
+- **Model performance** (titled **Models · last 28 days** when no model has speed data): up to five models ranked by observed calls. The shared
   `PerformanceAggregator` reports median tokens/sec, TTFT, duration, and failure count
   only where events actually contain each metric; unsupported values are never faked.
 
@@ -899,9 +903,11 @@ Five resting rows drill into one settings panel at a time:
   (Cookie *recommended* vs Local sessions) with the matching cookie field or status;
   Ollama daemon + proxy-listener health and **Copy Ollama env**; LM Studio
   install/version/telemetry/API-server health. Each states its actual coverage.
-- **Menu bar shows:** five checkboxes → `MenuBarItems`, plus the relocated Quit action.
+- **Menu bar shows:** five checkboxes → `MenuBarItems` and the gauge-style pills
+  (`MenuBarGaugeStyle`). The root row's subtitle is built from the actual selection.
 - **Provider colors:** seven swatches + hex field per provider, Reset.
-- **Usage chart:** cache toggle and legacy supporting-detail visibility controls.
+- **Usage chart:** cache toggle, chart switches (Bars/Line, Hide weekends, Stacked/Grouped),
+  and legacy supporting-detail visibility controls.
 - **Notifications:** Claude thresholds, Codex thresholds, Anthropic status changes,
   OpenAI status changes.
 
@@ -913,8 +919,17 @@ no longer stack collapsible cards; advanced visibility controls remain available
 the Usage-chart settings detail. The pinned limit rail cannot be hidden.
 
 ### 9.9 Service status and Quit relocation
-Service status moved from the footer into the persistent header. Quit moved into the
-Menu-bar settings detail so removing the footer does not remove functionality.
+Service status moved from the footer into the persistent header. **Quit TokenScope** is
+the last row of the Settings root list. Root rows are separated by an explicit 0.5 pt
+`Rectangle` (a `Divider()` in an overlay drew a vertical line through the list).
+
+### 9.9a Type scale and accessibility
+`MenuView` text sizes: 10 (caption, axis/unit labels), 11 (secondary), 12 (body), 13 (row
+title), 15 (header, rail percentage), plus the 38 pt headline; nothing below 10 pt.
+`.tertiary` is only for decoration (chevrons); section headers, axis/unit labels and notes
+are `.secondary`. Rail cells, provider rows, session rows and call rows are single
+accessibility elements with full-sentence labels; the bar chart and heatmap carry text
+summaries; `BrandMarkView` is labeled with the provider name.
 
 ### 9.10 Snapshot rendering
 `MenuView(snapshotInline: true)` renders the active facet in the same fixed 304 pt

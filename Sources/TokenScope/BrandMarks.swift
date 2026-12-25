@@ -273,5 +273,6 @@ struct BrandMarkView: View {
             .interpolation(.high)
             .frame(width: size, height: size)
             .foregroundStyle(tint ?? palette.color(origin))
+            .accessibilityLabel(origin.displayName)
     }
 }

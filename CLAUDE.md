@@ -32,7 +32,7 @@ swiftc Sources/TokenScope/Models.swift Sources/TokenScope/HTTPRequestScanner.swi
 swiftc Sources/TokenScope/Models.swift Sources/TokenScope/LMStudioEventParser.swift tools/verify-lmstudio.swift -o /tmp/tokenscope-lmstudio-checks && /tmp/tokenscope-lmstudio-checks
 swiftc Sources/TokenScope/ClaudeProjectRoots.swift tools/verify-claude-roots.swift -o /tmp/tokenscope-roots-checks && /tmp/tokenscope-roots-checks
 swiftc Sources/TokenScope/Models.swift Sources/TokenScope/CodexHistory.swift tools/verify-codex.swift -o /tmp/tokenscope-codex-checks && /tmp/tokenscope-codex-checks
-swiftc Sources/TokenScope/Models.swift Sources/TokenScope/EventReconciler.swift Sources/TokenScope/ClaudeTranscriptParser.swift tools/verify-transcript.swift -o /tmp/tokenscope-transcript-checks && /tmp/tokenscope-transcript-checks
+swiftc Sources/TokenScope/Models.swift Sources/TokenScope/EventReconciler.swift Sources/TokenScope/ClaudeTranscriptParser.swift Sources/TokenScope/TranscriptIO.swift Sources/TokenScope/HistoryFold.swift Sources/TokenScope/CodexHistory.swift tools/verify-transcript.swift -o /tmp/tokenscope-transcript-checks && /tmp/tokenscope-transcript-checks
 swiftc Sources/TokenScope/Models.swift Sources/TokenScope/CodexHistory.swift Sources/TokenScope/HistoryFold.swift tools/verify-window.swift -o /tmp/tokenscope-window-checks && /tmp/tokenscope-window-checks
 swiftc Sources/TokenScope/{Models,Fmt,PollSupport,TranscriptIO,HistoryFold,CodexHistory,EventReconciler,UsageStore,ResponseScanner,HTTPResponseFramer,HTTPRequestScanner,HTTPIdentityEncodingRewriter,TranscriptWatcher,ClaudeProjectRoots,ClaudeTranscriptParser}.swift tools/verify-store.swift -o /tmp/tokenscope-store-checks && /tmp/tokenscope-store-checks   # real UsageStore on a scratch TOKENSCOPE_SUPPORT_DIR
 swiftc Sources/TokenScope/PollSupport.swift tools/verify-lightness.swift -o /tmp/tokenscope-lightness-checks && /tmp/tokenscope-lightness-checks   # backoff, publish-on-change, today binary search, log rotation
@@ -133,6 +133,11 @@ reason (`MenuView(snapshotInline: true)`).
 - **Session names** come from Claude Code's `{"type":"ai-title","aiTitle":…}`
   line (the exact `/resume` name), then older `"summary"` lines, then first user
   message. ai-title overwrites; fallback only fills gaps.
+- **UI rules.** Type scale 10/11/12/13/15 (+38 headline), nothing under 10 pt; `.tertiary`
+  only for decoration. Limit percentage TEXT uses `LimitColors.text` (darker in light mode),
+  bars/dials use `LimitColors.fill`. Stale limits (`LimitRailPresentation.isStale`) render
+  dimmed/gray everywhere. Never put a bare `Divider()` in an overlay (draws vertical).
+  Chart switches are plain pills in Settings (no Picker/Toggle for them).
 - **Notifications** must be gated on `Bundle.main.bundleIdentifier != nil` —
   `UNUserNotificationCenter.current()` raises an NSException in the bare
   `--snapshot` binary. See `Notifier.available`.
