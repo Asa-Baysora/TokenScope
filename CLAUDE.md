@@ -166,9 +166,10 @@ Idle CPU must stay near zero. Measured regressions that were fixed; don't undo:
   TokenScope` is our own install flow); `ProcessReaper` runs once at startup and
   kills launchd-adopted (`ppid == 1`) strays matching the stream argv — this
   covers SIGKILL/crash. Before these, 28 orphans (~1.6 GB) had accumulated.
-- LM Studio spawns are **skipped while the app isn't running**
-  (`LMStudioCLI.appIsRunning`, bundle id ai.elementlabs.lmstudio) — the 30 s
-  retry cadence itself never stops, so a renamed bundle id degrades gracefully.
+- **Never spawn `lms` while LM Studio isn't running**
+  (`LMStudioCLI.appIsRunning`, bundle id ai.elementlabs.lmstudio), first launch
+  included: any `lms` command starts LM Studio headless. The 30 s recheck never
+  stops, so the watcher connects once the app opens.
 
 ## Runtime files
 
