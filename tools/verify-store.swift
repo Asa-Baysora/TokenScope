@@ -425,6 +425,108 @@ struct StoreChecks {
                   "route: the same event below another root's watermark drops")
         }
 
+        // 6. On-demand insights (UsageStoreInsights): breakdown, delegation, projects, active sessions,
+        //    previous period, advisor. Exact arithmetic on hand-built events (scratch support dir).
+        do {
+            wipe()
+            let store = UsageStore()
+            let nowI = Date()
+            let tI = cal.startOfDay(for: nowI)
+            func ce(_ t: Date, _ model: String, sub: Bool = false, project: String? = "RepoA", branch: String? = "main",
+                    input: Int = 0, output: Int = 0, cr: Int = 0, cw: Int = 0, h1: Int = 0, reasoning: Int = 0,
+                    session: String = "sA", provider: UsageOrigin = .claudeCode) -> UsageEvent {
+                UsageEvent(timestamp: t, provider: provider, source: .transcript, model: model, sessionId: session,
+                           projectName: project, inputTokens: input, outputTokens: output, cacheReadTokens: cr,
+                           cacheCreationTokens: cw, reasoningTokens: reasoning, tokenAccuracy: .exact,
+                           isSubagent: sub, gitBranch: branch, cacheCreation1hTokens: h1)
+            }
+            let t1 = tI.addingTimeInterval(1)
+            var n = 0
+            func add(_ e: UsageEvent) { n += 1; store.addTranscriptEvent(e, dedupKey: "ins\(n)"); pump() }
+            // main thread: 2 opus-5-5 calls; subagents: 1 opus-5-5, 1 haiku-5-5, 1 unpriced model; 1 ollama; 1 advisor
+            add(ce(t1, "claude-opus-5-5", input: 1_000, output: 2_000, cr: 100_000, cw: 10_000, h1: 4_000, reasoning: 500))
+            add(ce(t1.addingTimeInterval(1), "claude-opus-5-5", branch: "feat/x", input: 500, output: 1_000))
+            add(ce(t1.addingTimeInterval(2), "claude-opus-5-5", sub: true, project: "RepoB", input: 100, output: 400, session: "sB"))
+            add(ce(t1.addingTimeInterval(3), "claude-haiku-5-5", sub: true, project: "RepoB", input: 2_000, output: 1_000, cr: 5_000, session: "sB"))
+            add(ce(t1.addingTimeInterval(4), "claude-opus-5-6", sub: true, project: "RepoB", input: 700, output: 300, session: "sB"))
+            add(ce(t1.addingTimeInterval(5), "qwen3:8b", project: nil, input: 900, output: 90, session: "sO", provider: .ollama))
+            add(ce(t1.addingTimeInterval(6), "claude-opus-5-5 (advisor)", input: 10_000, output: 1_500, cr: 20_000, cw: 30_000, session: "sA"))
+            add(ce(t1.addingTimeInterval(7), "claude-sonnet-5-5 (advisor)", input: 4_000, output: 500, session: "sA"))
+
+            // breakdown
+            let b = store.breakdown(in: .today)
+            check(b.calls == 8 && b.freshInput == 1_000 + 500 + 100 + 2_000 + 700 + 900 + 10_000 + 4_000, "breakdown: calls/fresh input (\(b.calls), \(b.freshInput))")
+            check(b.cacheWrite1h == 4_000 && b.cacheWrite5m == 6_000 + 30_000 && b.cacheRead == 125_000 && b.reasoning == 500,
+                  "breakdown: cache write split 5m/1h, cache read, reasoning (\(b.cacheWrite5m)/\(b.cacheWrite1h))")
+            check(b.output == 2_000 + 1_000 + 400 + 1_000 + 300 + 90 + 1_500 + 500, "breakdown: output excludes nothing, reasoning not added")
+            let opus1 = (1_000.0 * 4 + 2_000 * 20 + 100_000 * 0.20 + 6_000 * 5 + 4_000 * 8) / 1e6
+            let opus2 = (500.0 * 4 + 1_000 * 20) / 1e6
+            let opus3 = (100.0 * 4 + 400 * 20) / 1e6
+            let haiku = (2_000.0 * 0.10 + 1_000 * 0.50 + 5_000 * 0.01) / 1e6
+            let advO = (10_000.0 * 4 + 1_500 * 20 + 20_000 * 0.20 + 30_000 * 5) / 1e6
+            let advS = (4_000.0 * 2 + 500 * 10) / 1e6
+            check(abs(b.costUSD - (opus1 + opus2 + opus3 + haiku + advO + advS)) < 1e-9, "breakdown: cost sums priced calls only (\(b.costUSD))")
+            check(b.unpricedCalls == 1, "breakdown: only the unknown Claude model is unpriced; ollama is free, not unpriced (\(b.unpricedCalls))")
+            check(store.breakdown(in: .today, provider: .ollama).calls == 1 && store.breakdown(in: .today, provider: .ollama).costUSD == 0
+                  && store.breakdown(in: .today, provider: .ollama).unpricedCalls == 0, "breakdown: provider filter, local model costs $0")
+
+            // delegation
+            let d = store.delegation(in: .today)
+            check(d.main.calls == 4 && d.subagent.calls == 3, "delegation: main 4 (2 calls + 2 advisor) / subagent 3 (\(d.main.calls)/\(d.subagent.calls))")
+            check(d.mainModel == "claude-opus-5-5", "delegation: main model is the most-used main-thread model (\(d.mainModel ?? "nil"))")
+            check(d.byModel.first { $0.model == "claude-haiku-5-5" }?.subagent.calls == 1
+                  && d.byModel.first { $0.model == "claude-opus-5-5" }?.main.calls == 2, "delegation: by-model split")
+            let cf = (100.0 * 4 + 400 * 20) / 1e6 + (2_000.0 * 4 + 1_000 * 20 + 5_000 * 0.20) / 1e6 + (700.0 * 4 + 300 * 20) / 1e6
+            check(d.estimatedSubagentCostAtMainModelRates != nil && abs(d.estimatedSubagentCostAtMainModelRates! - cf) < 1e-9,
+                  "delegation: counterfactual = subagent tokens at the main model's rates (\(String(describing: d.estimatedSubagentCostAtMainModelRates)) vs \(cf))")
+            check(d.subagent.unpricedCalls == 1, "delegation: unpriced subagent call surfaced")
+
+            // projects
+            let ps = store.projects(in: .today)
+            let a = ps.first { $0.project == "RepoA" }, bb = ps.first { $0.project == "RepoB" }
+            check(a?.usage.calls == 4 && bb?.usage.calls == 3 && ps.contains { $0.project == UsageStore.noProjectLabel },
+                  "projects: per resolved project + (no project) bucket")
+            check(Set(a?.branches.map(\.branch) ?? []) == ["main", "feat/x"] && a?.branches.first { $0.branch == "feat/x" }?.usage.calls == 1,
+                  "projects: per-branch breakdown")
+            check(abs((bb?.usage.costUSD ?? -1) - (opus3 + haiku)) < 1e-9, "projects: cost per project")
+            check(ps.first?.project == "RepoA", "projects: sorted by cost, descending")
+
+            // active sessions
+            let act = store.activeSessions(since: t1.addingTimeInterval(-1))
+            check(Set(act.map(\.sessionId)) == ["sA", "sB", "sO"], "active: every session with an event since the cutoff")
+            check(act.first { $0.sessionId == "sB" }?.calls == 3 && act.first { $0.sessionId == "sB" }?.freshTokens == (100 + 400) + (2_000 + 1_000) + (700 + 300),
+                  "active: fresh tokens + calls per session")
+            check(act.first?.sessionId == "sA" && act.first?.lastModel == "claude-sonnet-5-5 (advisor)", "active: newest activity first, last model")
+            check(store.activeSessions(since: t1.addingTimeInterval(60)).isEmpty, "active: nothing after the last event")
+
+            // advisor
+            let adv = store.advisorTotals(in: .today)
+            check(adv.consults == 2 && adv.averageContextTokens == Double((10_000 + 20_000 + 30_000) + 4_000) / 2, "advisor: consult count + average context")
+            check(abs(adv.usage.costUSD - (advO + advS)) < 1e-9 && adv.byModel.map(\.model).sorted() == ["claude-opus-5-5", "claude-sonnet-5-5"],
+                  "advisor: priced as base models")
+
+            // previous period: Today -> same clock span yesterday; 28 days -> nil (outside the live window)
+            let length = nowI.timeIntervalSince(tI)
+            if length > 4 {
+                let y = cal.date(byAdding: .day, value: -1, to: tI)!
+                add(ce(y.addingTimeInterval(length / 2), "claude-sonnet-5-5", input: 1_000_000, session: "sY"))
+                add(ce(y.addingTimeInterval(length + 60), "claude-sonnet-5-5", input: 7_000_000, session: "sY"))   // outside the same-span window
+                let prev = store.previousPeriodTotals(for: .today, now: nowI)
+                check(prev?.calls == 1 && prev?.freshInput == 1_000_000 && abs((prev?.costUSD ?? 0) - 2.0) < 1e-9,
+                      "previous (Today): same clock span yesterday only (\(String(describing: prev?.calls)) calls)")
+                let r = store.previousPeriodRange(for: .today, now: nowI)
+                check(r?.start == y && abs((r?.duration ?? 0) - length) < 1e-6, "previous (Today): range")
+                // 7 days: the preceding window of equal length is [start - L, start)
+                let wkStart = cal.date(byAdding: .day, value: -6, to: tI)!
+                let wr = store.previousPeriodRange(for: .week, now: nowI)
+                check(wr?.end == wkStart && abs((wr?.duration ?? 0) - nowI.timeIntervalSince(wkStart)) < 1e-6, "previous (7 days): contiguous, equal length")
+            }
+            check(store.previousPeriodTotals(for: .month, now: nowI) == nil, "previous (28 days): nil, not inside the live window")
+            check(store.previousPeriodRange(for: .week, now: nowI) != nil && store.previousPeriodRange(for: .month, now: nowI) == nil,
+                  "previous: 7 days has a window inside the live 28 days, 28 days does not")
+            check(store.eventsAreSorted, "insights fixtures kept events sorted")
+        }
+
         print(failures == 0 ? "store checks passed" : "store checks FAILED: \(failures)")
         exit(failures == 0 ? 0 : 1)
     }

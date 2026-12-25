@@ -807,6 +807,20 @@ model, Claude Code's own token counts plus the transcript-derived 1h share, comp
 `costUSD`; sessions with `hasUnknownModelCost` excluded. `tools/verify-pricing.swift` is the pure
 regression (rates, TTL split, tier edge, advisor, unpriced cases).
 
+### 7.9 On-demand insights — `UsageStoreInsights.swift`, `UsageBreakdown.swift`
+Computed when called (no timers, no publishing, no caches) from the sorted `events` window via
+`EventRange`; shadowed events excluded. `UsageBreakdown` = fresh input / output / cache read /
+cache write 5m / 1h / reasoning (subset of output) / calls / estimatedCalls / `costUSD` (priced
+calls only) / `unpricedCalls` (Claude + Codex calls `Pricing` can't price; local models are $0,
+not unpriced). API: `breakdown(in:provider:)`, `delegation(in:)` (main vs subagent, by model,
+`estimatedSubagentCostAtMainModelRates` — an ESTIMATE: subagent tokens at the main-thread
+model's rates), `projects(in:provider:)` (per resolved project with per-branch split),
+`activeSessions(since:)`, `previousPeriodRange(for:)` / `previousPeriodTotals(for:provider:)`
+(Today → same clock span yesterday; 7 days → the contiguous preceding window of equal length;
+nil when that window starts before `eventsCutoff`, so always nil for 28 days),
+`advisorTotals(in:)` (consults, usage, mean prompt size per consult), `events(from:to:)`.
+Checked in `tools/verify-store.swift` §6.
+
 ---
 
 ## 8. Provider identity, colors, and brand marks
@@ -1331,6 +1345,7 @@ the rationale lives here.
 |---|---|
 | `TokenScopeApp.swift` | `@main` dispatch, `AppServices` wiring, `MenuBarExtra` scene, menu-bar image assembly, `--snapshot/--gauges/--menubar` |
 | `Models.swift` | `UsageOrigin`, `EventSource`, `UsageEvent`, `LiveCall`, `Totals`, `SessionAgg`, `StatsPeriod`, `DayStat`, `DayAgg` |
+| `UsageStoreInsights.swift` / `UsageBreakdown.swift` | on-demand totals/delegation/projects/active sessions/previous period/advisor; see §7.9 |
 | `Pricing.swift` | API-equivalent list prices + `Pricing.cost(of:)` (nil = unpriced); see §7.8 |
 | `ProjectResolver.swift` | cwd → git-root project name (worktrees folded, cached) |
 | `TranscriptWalk.swift` | incremental per-root transcript discovery (dir-mtime pruned) |

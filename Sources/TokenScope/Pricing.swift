@@ -66,6 +66,13 @@ enum Pricing {
     /// whose output is `.estimated` yields a floor cost; callers should flag it with `~`.
     static func cost(of event: UsageEvent) -> Double? {
         guard event.provider == .claudeCode, let r = rates(forModel: event.model) else { return nil }
+        return cost(of: event, at: r)
+    }
+
+    /// The event's tokens priced at `r` instead of its own model's rates (the
+    /// "what if" arithmetic behind delegation counterfactuals). nil for non-Claude providers.
+    static func cost(of event: UsageEvent, at r: ModelRates) -> Double? {
+        guard event.provider == .claudeCode else { return nil }
         let cw1h = min(max(event.cacheCreation1hTokens, 0), event.cacheCreationTokens)
         let cw5m = event.cacheCreationTokens - cw1h
         var mult = 1.0

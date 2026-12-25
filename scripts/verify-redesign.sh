@@ -92,6 +92,9 @@ swiftc Sources/TokenScope/Models.swift \
   Sources/TokenScope/ClaudeProjectRoots.swift \
   Sources/TokenScope/ClaudeTranscriptParser.swift \
   Sources/TokenScope/ProjectResolver.swift \
+  Sources/TokenScope/Pricing.swift \
+  Sources/TokenScope/UsageBreakdown.swift \
+  Sources/TokenScope/UsageStoreInsights.swift \
   tools/verify-store.swift \
   -o "$cache_root/store-checks"
 # Drives the real UsageStore against a scratch TOKENSCOPE_SUPPORT_DIR (never ~/Library).
