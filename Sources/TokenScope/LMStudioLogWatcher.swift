@@ -17,8 +17,15 @@ final class LMStudioLogWatcher {
 
     init(store: UsageStore) { self.store = store }
 
+    /// Never spawn `lms` unless LM Studio is already running: any `lms` command
+    /// starts LM Studio in headless mode (`--run-as-service`) when it is closed,
+    /// so an unconditional first spawn woke LM Studio at every login.
     func start() {
-        queue.async { [weak self] in self?.launch() }
+        queue.async { [weak self] in
+            guard let self else { return }
+            // No CLI: let launch() report "unavailable" (it spawns nothing).
+            if self.cliPath == nil { self.launch() } else { self.launchWhenAppRunning() }
+        }
     }
 
     func stop() {
@@ -113,21 +120,25 @@ final class LMStudioLogWatcher {
     }
 
     /// Retry every 30s, but only SPAWN when the LM Studio app is actually
-    /// running — `lms log stream` exits instantly otherwise, and blind respawns
-    /// meant a subprocess launch every 30s around the clock while LM Studio was
-    /// closed. The workspace check is an optimization only: the 30s cadence
-    /// itself never stops, so a wrong bundle id degrades to the old behavior at
-    /// worst. All hops are async (stopAndWait queue.syncs from main — a
-    /// main.sync here would deadlock).
+    /// running. Spawning `lms` while it is closed starts LM Studio headless, so
+    /// the workspace check is a hard gate, on the first attempt as well as on
+    /// retries. Cost: if LM Studio's bundle id ever changes, the watcher stays
+    /// idle until `LMStudioCLI.appIsRunning` is updated.
     private func scheduleRelaunch() {
         queue.asyncAfter(deadline: .now() + 30) { [weak self] in
-            guard let self, !self.stopped else { return }
-            DispatchQueue.main.async {
-                let appRunning = LMStudioCLI.appIsRunning
-                self.queue.async { [weak self] in
-                    guard let self, !self.stopped else { return }
-                    if appRunning { self.launch() } else { self.scheduleRelaunch() }
-                }
+            self?.launchWhenAppRunning()
+        }
+    }
+
+    /// All hops are async (stopAndWait queue.syncs from main — a main.sync here
+    /// would deadlock).
+    private func launchWhenAppRunning() {
+        guard !stopped else { return }
+        DispatchQueue.main.async {
+            let appRunning = LMStudioCLI.appIsRunning
+            self.queue.async { [weak self] in
+                guard let self, !self.stopped else { return }
+                if appRunning { self.launch() } else { self.scheduleRelaunch() }
             }
         }
     }
