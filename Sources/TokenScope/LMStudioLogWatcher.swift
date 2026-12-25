@@ -134,7 +134,8 @@ final class LMStudioLogWatcher {
     /// would deadlock).
     private func launchWhenAppRunning() {
         guard !stopped else { return }
-        DispatchQueue.main.async {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
             let appRunning = LMStudioCLI.appIsRunning
             self.queue.async { [weak self] in
                 guard let self, !self.stopped else { return }
