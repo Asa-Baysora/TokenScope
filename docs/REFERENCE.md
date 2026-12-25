@@ -156,8 +156,10 @@ Defined in `Models.swift`. All token integers; money/percent never here.
 `enum UsageOrigin: String, CaseIterable { claudeCode, codex, ollama, lmStudio }`
 - `displayName` → `"Claude"`, `"Codex"`, `"Ollama"`, `"LM Studio"`.
 - **Classification rule** (`classifyClaudeCode(model:)`): a Claude Code transcript
-  line is `.claudeCode` iff `model.lowercased().hasPrefix("claude")`, otherwise
-  `.ollama`. This is how "Claude Code pointed at Ollama" is attributed to Ollama even
+  line is `.claudeCode` iff `isClaudeModelID(model)` (case-insensitive prefix `claude`,
+  or the Bedrock/gateway forms `anthropic.claude…`, `<region>.anthropic.claude…` with a
+  short alphabetic region such as `us.`/`eu.`/`apac.`, and `anthropic/claude…`; never a
+  substring match), otherwise `.ollama`. This is how "Claude Code pointed at Ollama" is attributed to Ollama even
   though the durable record is a Claude Code transcript. Codex and LM Studio never go
   through this path — they come only from their own watchers.
 
@@ -172,6 +174,13 @@ Defined in `Models.swift`. All token integers; money/percent never here.
 fields include token accuracy, operation, status, execution location, endpoint/request
 id, HTTP/finish/error category, duration breakdown, TTFT, and tokens/sec. Errors are
 sanitized categories only. The type is versioned-journal `Codable` and `Equatable`.
+Claude-transcript-only fields (decoded with `decodeIfPresent` defaults, so older journals
+load): `isSubagent` (`isSidechain` / `agentId` / a `subagents/` path component),
+`agentType` (`attributionAgent`, interned), `gitBranch` (interned), and
+`cacheCreation1hTokens` (a **subset** of `cacheCreationTokens`; the 5-minute share is the
+remainder). `projectName` is the git-resolved project (`ProjectResolver`: strips
+`/.claude/worktrees/<name>`, walks up to the nearest ancestor containing `.git`, never
+claiming `/` or `$HOME`; falls back to the last path component; cached per cwd).
 
 ### `LiveCall`
 `id, provider, model, inputTokens, outputTokens, outputAccuracy, operation, startedAt,
@@ -280,11 +289,16 @@ how it feeds the store → privacy → limitations.** Source file named in the h
   bytes. 954 MB / 156k lines: 7.0 s / 1.5 GB RSS before, 1.9 s / 82 MB after.
 - **Usage parse:** decodes `type == "assistant"`, reads `message.model` and
   `message.usage.{input_tokens, output_tokens, cache_read_input_tokens,
-  cache_creation_input_tokens}` (logic in `ClaudeTranscriptParser.swift`, unit-tested by
+  cache_creation_input_tokens}` plus `output_tokens_details.thinking_tokens` →
+  `reasoningTokens` (a subset of output, never added to totals again) and
+  `cache_creation.ephemeral_1h_input_tokens` → `cacheCreation1hTokens` (logic in `ClaudeTranscriptParser.swift`, unit-tested by
   `tools/verify-transcript.swift`). Provider = `classifyClaudeCode(model:)`. **Skips
   `model == "<synthetic>"`** lines entirely.
-- **Unfinalized messages (estimated):** messages ending in `tool_use` never receive a
-  `stop_reason`; every line carries the `message_start` usage snapshot (output ~1–10)
+- **Unfinalized messages (estimated):** a line with no `stop_reason` is a streaming
+  snapshot for EVERY provider: `tokenAccuracy = .estimated`, `status = .running`, never
+  `.exact`. (Measured 2026-12: only 6 of 17,105 messages never get a `stop_reason`;
+  the older "about half" figure predates Claude Code writing final usage on tool_use
+  messages.) For such a message every line carries the `message_start` usage snapshot (output ~1–10)
   although the content holds thinking + text + tool input. Input/cache fields are
   correct. Claude Code writes one content block per line, so the parser accumulates
   content chars (text + thinking + compact-JSON tool input, de-duplicated by block)
@@ -294,8 +308,11 @@ how it feeds the store → privacy → limitations.** Source file named in the h
   `tokenAccuracy = .estimated` (`ClaudeTranscriptParser.charsPerToken`, measured ≈4
   chars/token on finalized messages). `EventReconciler` ranks `.exact` > `.estimated`
   before token sum, so a later finalized line replaces the estimate and an estimate
-  never downgrades an exact record. Ollama-routed transcripts (provider `.ollama`)
-  stay `.exact` (proxy shadowing requires an exact transcript twin). The UI already
+  never downgrades an exact record. A finalized observation also outranks a non-final one
+  before token sums are compared (a non-final Ollama-routed `message_start` prompt
+  estimate used to beat the final line). Ollama-routed non-final lines keep their observed
+  counts (no content estimate), flagged estimated/running; the proxy twin match needs an
+  exact transcript line, so a message that never finalizes cannot shadow its proxy copy. The UI already
   renders `.estimated` with the `~` prefix / "estimated tokens" tooltip.
 - **Advisor iterations:** finalized lines may carry `usage.iterations[]`; entries of
   type `message` sum to the top-level usage (not re-emitted), while other types
