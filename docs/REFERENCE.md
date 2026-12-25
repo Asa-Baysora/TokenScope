@@ -725,7 +725,13 @@ Exactly one copy is counted:
 - Codex events: `codex:<rollout stem>:<timestamp>:<total in/out>` (NOT file path/offset).
 - LM Studio: prediction id when present, else
   `"lmstudio:<ts>:<prompt>:<predicted>:<model>"`.
-- `eventIDByDedupKey` plus `EventReconciler` upgrades an existing record in place.
+- `eventIDByDedupKey` plus `EventReconciler` upgrades an existing record in place. The
+  slot is found with `eventStampByKey` (dedup key → first-seen timestamp, which a
+  replacement never changes): `indexOfEvent` binary-searches the sorted `events` to that
+  timestamp and scans the equal-timestamp run for the id (was a linear `firstIndex` over
+  ~17k events per live line, and a full id→index map per batch). The stamp map is written
+  beside every key-map write and pruned in `trim()`; a key with no stamp falls back to a
+  linear scan. Checked against a reference fold in `tools/verify-store.swift`.
 
 ### 7.6 Aggregates (computed on demand, no caches to invalidate)
 - `events(in:)` — filters to the period and **excludes shadowed**.

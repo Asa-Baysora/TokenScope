@@ -306,6 +306,48 @@ struct StoreChecks {
             }
             check(r.eventsAreSorted, "randomised single+batch ingest/replace keeps events sorted")
             check(Set(r.events.map(\.id)).count == r.events.count, "no duplicate event ids after replacements")
+
+            // Dedup index vs a reference model: many events share a timestamp (ties), keys repeat
+            // across single + batch paths, and the store must end up with exactly the event the
+            // plain EventReconciler fold (first-seen timestamp, strongest observation) predicts.
+            wipe()
+            let d = UsageStore()
+            var model: [String: UsageEvent] = [:]
+            let tbase = cutoff.addingTimeInterval(7200)
+            for round in 0..<60 {
+                var batch: [(event: UsageEvent, dedupKey: String)] = []
+                for _ in 0..<Int.random(in: 1...30, using: &rng) {
+                    let key = "d\(Int.random(in: 0..<40, using: &rng))"
+                    let ts = tbase.addingTimeInterval(Double(Int.random(in: 0..<4, using: &rng)) * 60)   // only 4 distinct stamps
+                    let ev = claude(ts, out: Int.random(in: 1...300, using: &rng),
+                                    accuracy: Bool.random(using: &rng) ? .exact : .estimated)
+                    if let have = model[key] { model[key] = EventReconciler.replacement(existing: have, incoming: ev) ?? have }
+                    else { model[key] = ev }
+                    batch.append((ev, key))
+                    if round % 2 == 0 { d.addTranscriptEvent(ev, dedupKey: key) }
+                }
+                if round % 2 == 1 { d.ingest(batch: batch) }
+                pump()
+            }
+            check(d.events.count == model.count, "dedup index: one stored event per key (\(d.events.count) vs \(model.count))")
+            let want = model.values.map { "\($0.timestamp.timeIntervalSince1970):\($0.outputTokens):\($0.tokenAccuracy)" }.sorted()
+            let got = d.events.map { "\($0.timestamp.timeIntervalSince1970):\($0.outputTokens):\($0.tokenAccuracy)" }.sorted()
+            check(want == got, "dedup index: stored events equal the reconciler-fold reference model")
+            check(d.eventsAreSorted, "dedup index: sorted after tie-heavy stress")
+
+            // Fold interplay: an aged-out event folds on trim; replaying its key later never resurrects it.
+            wipe()
+            let f = UsageStore()
+            let old = cutoff.addingTimeInterval(-3 * 86400)
+            f.addTranscriptEvent(claude(old, out: 9), dedupKey: "old")
+            f.addTranscriptEvent(claude(tbase, out: 5), dedupKey: "fresh")
+            pump()
+            check(f.events.count == 1 && f.events[0].outputTokens == 5, "dedup index: aged event folded out of the window")
+            f.addTranscriptEvent(claude(old, out: 99), dedupKey: "old")
+            f.ingest(batch: [(claude(old, out: 99), "old"), (claude(tbase.addingTimeInterval(1), out: 50), "fresh")])
+            pump()
+            check(f.events.count == 1 && f.events[0].outputTokens == 50 && f.events[0].timestamp == tbase,
+                  "dedup index: folded key not resurrected; surviving key still replaces in place")
         }
 
 
