@@ -933,19 +933,11 @@ call's output is estimated (`Totals.estimated`).
 - **The gauge** (`MenuBarGauge`): a ~250° dial (start 215°, sweep 250°), 20×15 canvas,
   neutral gray track always drawn; when connected, a filled arc + needle + hub tinted
   by the percent ramp. No fill/needle when disconnected (`fraction == nil`).
-- **The color ramp** (`LimitsManager.rgb/color/nsColor(forPercent:)`) — used by both the
-  header bars and the gauge:
-
-  | Percent | Color |
-  |---|---|
-  | `< 75` | solid green `(0.20, 0.78, 0.35)` |
-  | `75–80` | gradient green→yellow |
-  | `80–85` | solid yellow `(1.0, 0.80, 0.0)` |
-  | `85–90` | gradient yellow→red |
-  | `≥ 90` | solid red `(1.0, 0.23, 0.19)` |
-
-  (These color breakpoints — 75/80/85/90 — are **distinct** from the notification
-  threshold bands — 25/50/75/90 — below.)
+- **The color ramp** (`LimitsManager.rgb/color/nsColor(forPercent:)`) — one scale,
+  `LimitSeverity` (`LimitRailPresentation.swift`), shared by the rail, header bars and
+  gauge: `< 60%` green `#30B85C`, `60–85%` amber `#E8981B`, `> 85%` red `#E5484D`
+  (hard steps, no gradient). These breakpoints are **distinct** from the notification
+  threshold bands (25/50/75/90) below.
 
 ---
 
@@ -1089,7 +1081,10 @@ SNAPSHOT_PERIOD=month SNAPSHOT_HIDE_WEEKENDS=1 .build/release/TokenScope --snaps
 `--snapshot` boots the real services, waits **8 s** for replay, and renders the active
 tab inline at 2× via `ImageRenderer`. Env overrides (pre-seed the matching prefs):
 `SNAPSHOT_PERIOD`, `SNAPSHOT_HIDE_WEEKENDS`, `SNAPSHOT_BAR_STYLE`, `SNAPSHOT_INCLUDE_CACHE`,
-`SNAPSHOT_TAB`, `SNAPSHOT_PROVIDER_{CLAUDE,CODEX,OLLAMA}`, `SNAPSHOT_APPEARANCE`.
+`SNAPSHOT_TAB`, `SNAPSHOT_PROVIDER_{CLAUDE,CODEX,OLLAMA}`, `SNAPSHOT_APPEARANCE`, plus
+`SNAPSHOT_DETAIL=providers|sessions` and `SNAPSHOT_PANEL=<settings panel id>` (seeded into
+`MenuView.SnapshotSeed`, never read in the real app). Switches persist in the bare binary's
+`TokenScope` defaults domain between runs, so set all of them every time.
 AppKit-backed controls (segmented pickers, checkboxes, `SecureField`, `ScrollView`,
 `ProgressView`) render as placeholders — that's an `ImageRenderer` limit, not a bug.
 The **menu-bar label** isn't in the popup: verify it with `screencapture` of the top
