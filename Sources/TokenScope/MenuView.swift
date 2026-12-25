@@ -56,8 +56,10 @@ struct MenuView: View {
     @State private var chatGPTCookieDraft = ""
     @State private var hexDraft: [String: String] = [:]   // per-provider hex field text
     @State private var contentHeight: CGFloat = 360
-    @State private var usageDetail: UsageDetail?
-    @State private var settingsPanel: SettingsPanel?
+    // Snapshot-only starting drill-in (`SnapshotSeed`, set by `Snapshot.run`);
+    // nil in the real app so production always opens on the summary pages.
+    @State private var usageDetail: UsageDetail? = SnapshotSeed.usageDetail
+    @State private var settingsPanel: SettingsPanel? = SnapshotSeed.settingsPanel
 
     /// Cap on the scroll viewport; tabs shorter than this shrink to fit (no dead
     /// gap above the footer), taller tabs scroll.
@@ -111,6 +113,13 @@ struct MenuView: View {
     enum UsageDetail: String {
         case providers
         case sessions
+    }
+
+    /// Starting `usageDetail`/`settingsPanel` for headless snapshots. Only
+    /// `Snapshot.run` writes these (SNAPSHOT_DETAIL / SNAPSHOT_PANEL).
+    enum SnapshotSeed {
+        nonisolated(unsafe) static var usageDetail: UsageDetail?
+        nonisolated(unsafe) static var settingsPanel: SettingsPanel?
     }
 
     enum SettingsPanel: String {
