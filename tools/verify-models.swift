@@ -273,6 +273,17 @@ struct ModelChecks {
                    && StatsPeriod.month.rawValue == "month",
                    "month period is 28 days / '28 Days' and keeps its stored raw value")
 
+        // Fmt.compact: three significant figures, B unit, no "1000k"/"1000M".
+        let compactCases: [(Int, String)] = [
+            (0, "0"), (999, "999"), (1_000, "1.0k"), (48_512, "48.5k"), (99_949, "99.9k"),
+            (99_950, "100k"), (503_400, "503k"), (999_499, "999k"), (999_500, "1.00M"),
+            (9_450_000, "9.45M"), (10_210_000, "10.2M"), (502_970_000, "503M"),
+            (999_600_000, "1.00B"), (4_150_860_000, "4.15B"),
+        ]
+        for (value, expected) in compactCases {
+            try expect(Fmt.compact(value) == expected, "compact(\(value)) == \(expected), got \(Fmt.compact(value))")
+        }
+
         print("model checks passed")
     }
 
