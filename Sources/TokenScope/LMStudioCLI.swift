@@ -13,9 +13,10 @@ enum LMStudioCLI {
     }
 
     /// Cheap, subprocess-free "is the LM Studio app running" check (verified
-    /// bundle id: ai.elementlabs.lmstudio). Used ONLY as an optimization to
-    /// skip pointless `lms` spawns while the app is closed — callers must keep
-    /// their normal retry path so a renamed bundle id can never dead-end them.
+    /// bundle id: ai.elementlabs.lmstudio). Gates every `lms` spawn: running
+    /// `lms` while the app is closed starts LM Studio in headless mode, so
+    /// callers must not spawn when this is false. Callers keep retrying on
+    /// their normal cadence so they connect once the app opens.
     static var appIsRunning: Bool {
         NSWorkspace.shared.runningApplications.contains {
             $0.bundleIdentifier == "ai.elementlabs.lmstudio"

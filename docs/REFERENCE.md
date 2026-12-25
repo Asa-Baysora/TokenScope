@@ -445,8 +445,10 @@ toggle + login-persistent setup is the planned feature pass.
   source = .lmStudioLog, sessionId = "lmstudio:<model>"`. The stream has no session id,
   so events group per model. **Dedup key** =
   `"lmstudio:<ts>:<prompt>:<predicted>:<model>"`.
-- **Resilience:** `lms log stream` exits when LM Studio isn't running or on a transient
-  error; the watcher relaunches **30 s** later (`asyncAfter(deadline: .now()+30)`).
+- **Resilience:** `lms log stream` is spawned only while the LM Studio app is running
+  (`LMStudioCLI.appIsRunning`), on the first attempt as well as on retries: any `lms`
+  command starts LM Studio headless when it is closed. The watcher rechecks every
+  **30 s** and relaunches the stream after an exit.
 - **Requires:** the CLI's `--source model --stats` flags (LM Studio **v0.3.26+**).
 - **Limitation:** **live-only** — no history before the app launched (there is no
   backfill from `~/.lmstudio/conversations/*.json`; that is a documented fast-follow).
