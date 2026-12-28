@@ -22,6 +22,24 @@ enum Fmt {
         return String(format: format, v) + units[i].1
     }
 
+    /// API-equivalent dollars: cents under $100, whole dollars above ("$12.34", "$412", "$1,234").
+    static func usd(_ v: Double) -> String {
+        if v < 0.005 { return "<$0.01" }
+        if v < 100 { return String(format: "$%.2f", v) }
+        let f = NumberFormatter()
+        f.numberStyle = .decimal
+        f.maximumFractionDigits = 0
+        f.locale = Locale(identifier: "en_US_POSIX")
+        return "$" + (f.string(from: NSNumber(value: v.rounded())) ?? String(format: "%.0f", v))
+    }
+
+    /// Whole-number percent of a part in a whole; "<1%" for a non-zero sliver, "" for no whole.
+    static func share(_ part: Int, of whole: Int) -> String {
+        guard whole > 0, part > 0 else { return whole > 0 ? "0%" : "" }
+        let pct = Double(part) / Double(whole) * 100
+        return pct < 1 ? "<1%" : "\(Int(pct.rounded()))%"
+    }
+
     static let time: DateFormatter = {
         let f = DateFormatter()
         f.dateFormat = "HH:mm:ss"

@@ -41,6 +41,8 @@ struct MenuView: View {
     // Cache reads/writes are most of the real context volume, so the chart
     // counts them by default; Settings can drop them for an in/out-only view.
     @AppStorage("ChartIncludeCache") private var chartIncludeCache = true
+    // Every dollar figure in the app is an API-equivalent ESTIMATE at list prices; off hides them all.
+    @AppStorage("ShowAPIDollars") private var showDollars = true
     @AppStorage("CollapsedSections") private var collapsedRaw = ""
     @AppStorage("HiddenSections") private var hiddenRaw = ""
     // Origins the user has switched off for the front-page split. Empty = show
@@ -515,7 +517,7 @@ struct MenuView: View {
         let totals = store.totals(for: nil, in: period)
         let fresh = totals.input + totals.output
         let cached = totals.cacheRead + totals.cacheCreate
-        let headline = fresh + (chartIncludeCache ? cached : 0)
+        let headline = tokens(totals)
         // Every origin the user hasn't switched off that actually has usage in
         // this period. Previously this was hardcoded to Claude Code + Codex, so
         // Ollama and LM Studio tokens counted toward `headline` but had no bar —
@@ -541,8 +543,11 @@ struct MenuView: View {
                     .help(totals.estimated > 0
                           ? "~ means \(totals.estimated) call\(totals.estimated == 1 ? "" : "s") in this period have estimated output tokens (counted from visible text before final usage arrived); the total is a floor."
                           : "")
-                Text("tokens")
+                Text(chartIncludeCache ? "tokens incl. cache" : "tokens in/out")
                     .font(.system(size: 10)).foregroundStyle(.secondary)
+                    .help(chartIncludeCache
+                          ? "Fresh input + output + cache reads and writes. The same definition is used by the menu bar, provider bars, models and projects. Change it in Settings → Usage chart."
+                          : "Fresh input + output only (cache excluded). The same definition is used by the menu bar, provider bars, models and projects. Change it in Settings → Usage chart.")
             }
             .padding(.bottom, 11)
 
@@ -618,7 +623,7 @@ struct MenuView: View {
                     Button { animateFacetChange { usageDetail = .sessions } } label: {
                         VStack(alignment: .leading, spacing: 1) {
                             Text("top project").font(.system(size: 10)).foregroundStyle(.secondary)
-                            Text(topProjectName ?? "No project yet")
+                            Text(store.projects(in: period).first?.project ?? "No project yet")
                                 .font(.system(size: 12, weight: .medium))
                                 .lineLimit(1).truncationMode(.middle)
                         }
@@ -681,9 +686,7 @@ struct MenuView: View {
     }
 
     private func usageTokens(for provider: UsageOrigin) -> Int {
-        let totals = store.totals(for: provider, in: period)
-        return totals.input + totals.output
-            + (chartIncludeCache ? totals.cacheRead + totals.cacheCreate : 0)
+        tokens(store.totals(for: provider, in: period))
     }
 
     struct FrontPageEntry {
@@ -764,15 +767,6 @@ struct MenuView: View {
         .background(RoundedRectangle(cornerRadius: 9).fill(Color.primary.opacity(0.035)))
     }
 
-    private var topProjectName: String? {
-        var totals: [String: Int] = [:]
-        for event in store.events(in: period) {
-            guard let project = event.projectName, !project.isEmpty else { continue }
-            totals[project, default: 0] += event.inputTokens + event.outputTokens
-                + (chartIncludeCache ? event.cacheReadTokens + event.cacheCreationTokens : 0)
-        }
-        return totals.max { $0.value < $1.value }?.key
-    }
 
     private func usageDetailFacet(_ detail: UsageDetail) -> some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -864,7 +858,7 @@ struct MenuView: View {
                 settingsRow(icon: "circle.lefthalf.filled", title: "Provider colors",
                             subtitle: "Claude · Codex · Ollama · LM Studio", panel: .colors)
                 settingsRow(icon: "chart.line.uptrend.xyaxis", title: "Usage chart",
-                            subtitle: chartIncludeCache ? "Includes cached tokens" : "Fresh tokens only", panel: .chart)
+                            subtitle: chartIncludeCache ? "Counts cached tokens" : "Fresh tokens only", panel: .chart)
                 settingsRow(icon: "bell", title: "Notifications",
                             subtitle: "Limit thresholds · service status", panel: .notifications)
                 Button { NSApplication.shared.terminate(nil) } label: {
@@ -1626,23 +1620,77 @@ struct MenuView: View {
         }
     }
 
+    /// The one token definition: fresh input + output, plus cache reads/writes when
+    /// `ChartIncludeCache` is on. Every surface (menu bar, headline, provider/model/project/
+    /// session rows) goes through this or the equivalent `UsageBreakdown` form below.
+    private func tokens(_ t: Totals) -> Int {
+        t.input + t.output + (chartIncludeCache ? t.cacheRead + t.cacheCreate : 0)
+    }
+
+    private func tokens(_ b: UsageBreakdown) -> Int {
+        chartIncludeCache ? b.allTokens : b.headlineTokens
+    }
+
+    /// "≈ $12.34" for a priced slice; nil when dollars are switched off, the slice has nothing
+    /// priceable (local models), or nothing could be priced. Never "$0" for unpriced rows.
+    private func dollarText(_ b: UsageBreakdown) -> String? {
+        guard showDollars else { return nil }
+        if b.costUSD > 0 { return "≈ \(Fmt.usd(b.costUSD))" + (b.unpricedCalls > 0 ? " + unpriced" : "") }
+        return b.unpricedCalls > 0 ? "unpriced" : nil
+    }
+
+    private struct ModelRow {
+        let model: String
+        var totals = Totals()
+        var usage = UsageBreakdown()
+    }
+
+    /// Per-model rows for a provider in one pass, ranked by the headline token definition
+    /// (so an "(advisor)" row with a big prompt cannot float to the top by accident).
+    private func modelRows(_ p: UsageOrigin) -> [ModelRow] {
+        var by: [String: ModelRow] = [:]
+        for e in store.events(in: period) where e.provider == p {
+            var r = by[e.model] ?? ModelRow(model: e.model)
+            r.totals.add(e); r.usage.add(e)
+            by[e.model] = r
+        }
+        return by.values.sorted {
+            let (l, r) = (tokens($0.totals), tokens($1.totals))
+            return l == r ? $0.model < $1.model : l > r
+        }
+    }
+
+    @ViewBuilder private var claudeDelegationSection: some View { EmptyView() }
+
     private func providerBlock(_ p: UsageOrigin) -> some View {
-        let models = store.modelTotals(for: p, in: period)
-        let shown = Array(models.prefix(5))
+        let rows = modelRows(p)
+        let shown = Array(rows.prefix(5))
+        let providerTotal = rows.reduce(0) { $0 + tokens($1.totals) }
         return VStack(alignment: .leading, spacing: 3) {
             providerRow(p)
-            ForEach(shown, id: \.model) { m in
-                HStack(spacing: 6) {
-                    Text(m.model).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
-                    Spacer()
-                    Text(modelDetail(m.totals))
-                        .help(m.totals.estimated > 0 ? "~ means some calls have estimated output tokens; the figure is a floor." : "")
-                        .font(.system(size: 11)).foregroundStyle(.secondary).monospacedDigit().fixedSize()
+            if p == .claudeCode { claudeDelegationSection }
+            ForEach(shown, id: \.model) { r in
+                let unmetered = r.totals.unmetered == r.totals.calls
+                VStack(alignment: .leading, spacing: 0) {
+                    HStack(spacing: 6) {
+                        Text(r.model).font(.system(size: 11)).foregroundStyle(.secondary)
+                            .lineLimit(1).truncationMode(.tail)
+                        Spacer(minLength: 4)
+                        Text(unmetered ? "—" : Fmt.compact(tokens(r.totals)))
+                            .font(.system(size: 11, weight: .medium, design: .monospaced)).fixedSize()
+                        Text(unmetered ? "" : Fmt.share(tokens(r.totals), of: providerTotal))
+                            .font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary)
+                            .frame(width: 34, alignment: .trailing)
+                    }
+                    Text(modelDetail(r))
+                        .font(.system(size: 10)).foregroundStyle(.secondary).monospacedDigit()
+                        .lineLimit(1)
+                        .help(r.totals.estimated > 0 ? "~ means some calls have estimated output tokens; the figure is a floor." : "")
                 }
                 .padding(.leading, 17)
             }
-            if models.count > shown.count {
-                Text("+ \(models.count - shown.count) more models")
+            if rows.count > shown.count {
+                Text("+ \(rows.count - shown.count) more models")
                     .font(.system(size: 11)).foregroundStyle(.secondary).padding(.leading, 17)
             }
         }
@@ -1654,11 +1702,19 @@ struct MenuView: View {
 
     /// Per-model detail line. All-unmetered models (Ollama Desktop) say so
     /// instead of "↑ 0 ↓ 0"; mixed models carry the unmetered count so the
-    /// token totals aren't silently read as covering every call.
-    private func modelDetail(_ t: Totals) -> String {
+    /// token totals aren't silently read as covering every call. Reasoning is a subset
+    /// of output ("27% thinking"); the ≈ $ is an API-equivalent estimate.
+    private func modelDetail(_ r: ModelRow) -> String {
+        let t = r.totals
         if t.unmetered == t.calls { return "no token data · \(calls(t.calls))" }
-        let unmetered = t.unmetered > 0 ? " · \(t.unmetered) unmetered" : ""
-        return "↑ \(Fmt.compact(t.input))  ↓ \(t.estimated > 0 ? "~" : "")\(Fmt.compact(t.output))  · \(calls(t.calls))\(unmetered)"
+        var parts = ["↑ \(Fmt.compact(t.input))  ↓ \(t.estimated > 0 ? "~" : "")\(Fmt.compact(t.output))",
+                     calls(t.calls)]
+        if t.unmetered > 0 { parts.append("\(t.unmetered) unmetered") }
+        if t.reasoning > 0, t.output > 0 {
+            parts.append("\(Fmt.share(t.reasoning, of: t.output)) thinking")
+        }
+        if let d = dollarText(r.usage) { parts.append(d) }
+        return parts.joined(separator: " · ")
     }
 
     /// Provider header, two lines: name + call count, then the metrics on their
@@ -1674,6 +1730,11 @@ struct MenuView: View {
                 BrandMarkView(origin: p, size: 14)
                 Text(p.displayName).font(.system(size: 12, weight: .medium)).fixedSize()
                 Spacer()
+                if t.calls > 0, t.unmetered < t.calls {
+                    Text(Fmt.compact(tokens(t)))
+                        .font(.system(size: 12, weight: .semibold, design: .monospaced)).fixedSize()
+                        .help(chartIncludeCache ? "Tokens incl. cache (the app-wide definition)" : "Tokens in/out (the app-wide definition)")
+                }
                 Text(t.calls == 0 ? "—" : calls(t.calls))
                     .font(.system(size: 12)).foregroundStyle(.secondary).monospacedDigit()
             }
@@ -1725,10 +1786,7 @@ struct MenuView: View {
     }
 
     /// Tokens a session row shows and is ranked by (cache follows the chart setting).
-    private func sessionTokens(_ s: SessionAgg) -> Int {
-        s.totals.input + s.totals.output
-            + (chartIncludeCache ? s.totals.cacheRead + s.totals.cacheCreate : 0)
-    }
+    private func sessionTokens(_ s: SessionAgg) -> Int { tokens(s.totals) }
 
     @ViewBuilder private var sessionsContent: some View {
         let all = store.sessions(in: period, includeCache: chartIncludeCache)
@@ -2225,10 +2283,10 @@ struct MenuView: View {
 
     private var usageChartGroup: some View {
         VStack(alignment: .leading, spacing: 5) {
-            Toggle("Include cached tokens in chart & heatmap", isOn: $chartIncludeCache)
+            Toggle("Count cache in totals, chart & heatmap", isOn: $chartIncludeCache)
                 .font(.system(size: 12))
                 .toggleStyle(.checkbox).controlSize(.small)
-            Text("Cache reads/writes are context the model actually processed each call and usually dwarf fresh input. Off = fresh input + output only.")
+            Text("One definition everywhere (menu bar, headline, providers, models, projects, sessions). Cache reads/writes are context the model actually processed each call and usually dwarf fresh input. Off = fresh input + output only.")
                 .font(.system(size: 10)).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             // Plain pills (not Picker/Toggle): AppKit mini controls misreport width

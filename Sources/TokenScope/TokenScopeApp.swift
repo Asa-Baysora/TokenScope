@@ -107,6 +107,9 @@ struct TokenScopeApp: App {
     @StateObject private var palette = AppServices.shared.palette
     // Which fields the menu bar shows: any Claude/Codex limit window plus tokens.
     @AppStorage("MenuBarItems") private var menuBarItemsRaw = "tokens"
+    // The one token definition (fresh in/out, or incl. cache) also drives the bar's count;
+    // observed here so flipping the Settings toggle rebuilds the bitmap.
+    @AppStorage("ChartIncludeCache") private var includeCache = true
     @AppStorage(MenuBarRender.GaugeStyle.key) private var gaugeStyleRaw = MenuBarRender.GaugeStyle.dial.rawValue
 
     var body: some Scene {
@@ -167,7 +170,7 @@ struct TokenScopeApp: App {
                                 stale: stale(codexWindows.first { $0.id == "codex-secondary" }, error: codexError)))
         }
         let wantTokens = items.contains("tokens") || gauges.isEmpty
-        let tokens = wantTokens ? store.menuTitle : nil
+        let tokens = wantTokens ? store.menuTitle(includeCache: includeCache) : nil
         let style = MenuBarRender.GaugeStyle(rawValue: gaugeStyleRaw) ?? .dial
         return (MenuBarRender.image(gauges: gauges, tokens: tokens, dark: appearance.dark, style: style),
                 MenuBarRender.accessibilityLabel(gauges: gauges, tokens: tokens))

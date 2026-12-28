@@ -10,9 +10,10 @@ final class UsageStore: ObservableObject {
     @Published private(set) var events: [UsageEvent] = [] {
         didSet { todayCache = nil }
     }
-    /// menu-bar "tokens today" (input + output), valid for one calendar day and
-    /// until `events` next mutates. Not published: it is derived state.
-    private var todayCache: (dayStart: Date, tokens: Int)?
+    /// menu-bar "tokens today", valid for one calendar day and until `events` next
+    /// mutates. Holds both definitions (fresh input + output, and that plus cache) so the
+    /// `ChartIncludeCache` setting can flip without a rescan. Not published: derived state.
+    private var todayCache: (dayStart: Date, fresh: Int, withCache: Int)?
     private var midnightTimer: Timer?
     @Published private(set) var liveCalls: [LiveCall] = []
     @Published var proxyStatus = "proxy starting…"
@@ -1044,7 +1045,7 @@ final class UsageStore: ObservableObject {
     /// conversation" boilerplate), then `<project> · <start HH:mm>` — never a
     /// bare hex session id. `e` is the session's first event in the period, so
     /// its timestamp is the (period-local) start time.
-    private func sessionTitle(for key: String, sample e: UsageEvent) -> String {
+    func sessionTitle(for key: String, sample e: UsageEvent) -> String {
         if e.source == .proxy { return "Ollama (direct)" }
         if e.source == .ollamaDesktop { return "Ollama Desktop" }
         if let name = sessionNames[key], !name.hasPrefix("This session is being continued") {
@@ -1061,21 +1062,24 @@ final class UsageStore: ObservableObject {
         let f = DateFormatter(); f.dateFormat = "HH:mm"; return f
     }()
 
-    var menuTitle: String {
+    /// Menu-bar text. `includeCache` is the ONE app-wide token definition
+    /// (`ChartIncludeCache`): fresh input + output, plus cache reads/writes when on.
+    func menuTitle(includeCache: Bool) -> String {
         if let live = liveCalls.last, now.timeIntervalSince(live.lastUpdate) < 8 {
             return "↓\(Fmt.compact(live.outputTokens))"
         }
-        return Fmt.compact(todayTokens)
+        return Fmt.compact(todayTokens(includeCache: includeCache))
     }
 
-    /// Today's input + output, cached per (calendar day, events mutation).
-    private var todayTokens: Int {
+    /// Today's tokens under the chosen definition, cached per (calendar day, events mutation).
+    private func todayTokens(includeCache: Bool) -> Int {
         let dayStart = Calendar.current.startOfDay(for: Date())
-        if let c = todayCache, c.dayStart == dayStart { return c.tokens }
+        if let c = todayCache, c.dayStart == dayStart { return includeCache ? c.withCache : c.fresh }
         var t = Totals()
         for e in events(in: .today) { t.add(e) }
-        let tokens = t.input + t.output
-        todayCache = (dayStart, tokens)
-        return tokens
+        let fresh = t.input + t.output
+        let all = fresh + t.cacheRead + t.cacheCreate
+        todayCache = (dayStart, fresh, all)
+        return includeCache ? all : fresh
     }
 }
