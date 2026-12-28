@@ -43,8 +43,10 @@ enum ClaudeProjectRoots {
     /// parser's `id:requestId` dedup key would not match) and include streaming
     /// partials. The watcher must skip them.
     static func isIgnoredTranscript(_ url: URL) -> Bool {
-        url.lastPathComponent == "audit.jsonl"
+        isIgnoredTranscriptName(url.lastPathComponent)
     }
+
+    static func isIgnoredTranscriptName(_ name: String) -> Bool { name == "audit.jsonl" }
 
     /// Hidden directories the enumerator may descend into, per root kind. Cowork
     /// keeps its Claude Code transcripts under
@@ -63,7 +65,7 @@ enum ClaudeProjectRoots {
                                      fileManager fm: FileManager = .default) -> [URL] {
         guard let en = fm.enumerator(
             at: root,
-            includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey, .isDirectoryKey],
+            includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey, .isDirectoryKey, .isSymbolicLinkKey],
             options: []) else { return [] }
         let allowed = descendableHiddenDirectories(for: kind)
         var out: [URL] = []
@@ -80,7 +82,12 @@ enum ClaudeProjectRoots {
                 if isDir && !allowed.contains(name) { en.skipDescendants() }
                 continue   // hidden file, or the hidden directory entry itself
             }
-            if u.pathExtension == "jsonl" && !isIgnoredTranscript(u) { out.append(u) }
+            if u.pathExtension == "jsonl" && !isIgnoredTranscript(u) {
+                // Symlinked transcripts are skipped (same rule as TranscriptWalk): the 10 s pass
+                // would `lstat` the link's own size and could reset the file's offset.
+                if (try? u.resourceValues(forKeys: [.isSymbolicLinkKey]))?.isSymbolicLink == true { continue }
+                out.append(u)
+            }
         }
         return out
     }

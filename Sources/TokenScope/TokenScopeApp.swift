@@ -107,6 +107,10 @@ struct TokenScopeApp: App {
     @StateObject private var palette = AppServices.shared.palette
     // Which fields the menu bar shows: any Claude/Codex limit window plus tokens.
     @AppStorage("MenuBarItems") private var menuBarItemsRaw = "tokens"
+    // The one token definition (fresh in/out, or incl. cache) also drives the bar's count;
+    // observed here so flipping the Settings toggle rebuilds the bitmap.
+    @AppStorage("ChartIncludeCache") private var includeCache = true
+    @AppStorage(MenuBarRender.GaugeStyle.key) private var gaugeStyleRaw = MenuBarRender.GaugeStyle.dial.rawValue
 
     var body: some Scene {
         MenuBarExtra {
@@ -115,7 +119,9 @@ struct TokenScopeApp: App {
         } label: {
             // ONE image — the menu bar reliably renders a single Image but drops
             // elements from a multi-part label and strips text color.
-            Image(nsImage: menuBarImage)
+            let label = menuBarLabel
+            Image(nsImage: label.image)
+                .accessibilityLabel(label.sentence)
         }
         .menuBarExtraStyle(.window)
     }
@@ -123,38 +129,50 @@ struct TokenScopeApp: App {
     /// Composited menu-bar bitmap: a labeled colored gauge per selected limit
     /// window (5h session, 7d weekly), plus the daily token count. Each gauge
     /// fills/colors to ITS OWN utilization. Always shows tokens if nothing else
-    /// resolves, so the bar is never empty.
-    private var menuBarImage: NSImage {
+    /// resolves, so the bar is never empty. A gauge whose source errored or whose
+    /// window already reset renders gray (`stale`, same rule as the rail); it is
+    /// re-evaluated whenever the scene re-renders — no timer.
+    private var menuBarLabel: (image: NSImage, sentence: String) {
         // The persisted item ids keep the legacy "chatgpt*" spelling (renaming
         // them would silently reset users' menu-bar choices); everything in-memory
         // uses the Codex domain.
         let items = Set(menuBarItemsRaw.split(separator: ",").map(String.init))
+        let now = Date()
+        func stale(_ window: LimitWindow?, fault: LimitSourceFault?) -> Bool {
+            LimitRailPresentation.isStale(resetsAt: window?.resetsAt, fault: fault, now: now)
+        }
         var gauges: [MenuBarRender.Gauge] = []
         if items.contains("session"), let p = limits.sessionPercent {
-            gauges.append(.init(origin: .claudeCode, period: "5h", pct: p))
+            gauges.append(.init(origin: .claudeCode, period: "5h", pct: p,
+                                stale: stale(limits.windows.first { $0.id == "five_hour" }, fault: limits.fault)))
         }
         if items.contains("weekly"), let p = limits.weeklyPercent {
-            gauges.append(.init(origin: .claudeCode, period: "7d", pct: p))
+            gauges.append(.init(origin: .claudeCode, period: "7d", pct: p,
+                                stale: stale(limits.windows.first { $0.id == "seven_day" }, fault: limits.fault)))
         }
         // Codex gauges read whichever source is active (auto-prefer cookie when
         // connected, unless the user explicitly chose local).
         let codexSrc = UserDefaults.standard.string(forKey: "CodexSource") ?? ""
         let codexCookie = codexSrc == "cookie" || (codexSrc != "local" && chatGPTLimits.connected)
+        let codexWindows = codexCookie ? chatGPTLimits.windows : openAILimits.windows
+        let codexError = codexCookie ? chatGPTLimits.fault : nil
         if items.contains("chatgptPrimary"),
            let p = codexCookie ? chatGPTLimits.primaryPercent : openAILimits.primaryPercent {
             let dur = (codexCookie ? chatGPTLimits.primaryDuration : openAILimits.primaryDuration) ?? ""
-            gauges.append(.init(origin: .codex, period: dur, pct: p))
+            gauges.append(.init(origin: .codex, period: dur, pct: p,
+                                stale: stale(codexWindows.first { $0.id == "codex-primary" }, fault: codexError)))
         }
         if items.contains("chatgptSecondary"),
            let p = codexCookie ? chatGPTLimits.secondaryPercent : openAILimits.secondaryPercent {
             let dur = (codexCookie ? chatGPTLimits.secondaryDuration : openAILimits.secondaryDuration) ?? ""
-            gauges.append(.init(origin: .codex, period: dur, pct: p))
+            gauges.append(.init(origin: .codex, period: dur, pct: p,
+                                stale: stale(codexWindows.first { $0.id == "codex-secondary" }, fault: codexError)))
         }
         let wantTokens = items.contains("tokens") || gauges.isEmpty
-        return MenuBarRender.image(
-            gauges: gauges,
-            tokens: wantTokens ? store.menuTitle : nil,
-            dark: appearance.dark)
+        let tokens = wantTokens ? store.menuTitle(includeCache: includeCache) : nil
+        let style = MenuBarRender.GaugeStyle(rawValue: gaugeStyleRaw) ?? .dial
+        return (MenuBarRender.image(gauges: gauges, tokens: tokens, dark: appearance.dark, style: style),
+                MenuBarRender.accessibilityLabel(gauges: gauges, tokens: tokens))
     }
 }
 
@@ -201,28 +219,49 @@ enum Main {
     /// onto a dark backdrop so the actual bar content can be eyeballed offline.
     @MainActor
     private static func dumpMenuBar(path: String) {
-        // Several selections stacked, to verify separators and the both-on labels.
-        let cases: [NSImage] = [
-            MenuBarRender.image(gauges: [.init(origin: .claudeCode, period: "5h", pct: 28)], tokens: nil, dark: true),
-            MenuBarRender.image(gauges: [.init(origin: .claudeCode, period: "5h", pct: 28)], tokens: "2.85M", dark: true),
-            MenuBarRender.image(gauges: [
-                .init(origin: .claudeCode, period: "5h", pct: 28),
-                .init(origin: .claudeCode, period: "7d", pct: 21),
-                .init(origin: .codex, period: "5h", pct: 48),
-                .init(origin: .codex, period: "7d", pct: 7),
-            ], tokens: "2.85M", dark: true),
+        // Several selections stacked, to verify separators, period suffixes
+        // (only when a provider repeats), stale gray and both gauge styles.
+        let mixed: [MenuBarRender.Gauge] = [
+            .init(origin: .claudeCode, period: "5h", pct: 28),
+            .init(origin: .claudeCode, period: "7d", pct: 21),
+            .init(origin: .codex, period: "5h", pct: 48),
+            .init(origin: .codex, period: "7d", pct: 7),
         ]
+        let hot: [MenuBarRender.Gauge] = [
+            .init(origin: .claudeCode, period: "5h", pct: 91),
+            .init(origin: .codex, period: "5h", pct: 72),
+        ]
+        let staleSet: [MenuBarRender.Gauge] = [
+            .init(origin: .claudeCode, period: "5h", pct: 91, stale: true),
+            .init(origin: .codex, period: "5h", pct: 48),
+        ]
+        var cases: [(image: NSImage, dark: Bool)] = []
+        for style in [MenuBarRender.GaugeStyle.dial, .percent] {
+            let one = [MenuBarRender.Gauge(origin: .claudeCode, period: "5h", pct: 28)]
+            func add(_ g: [MenuBarRender.Gauge], _ t: String?, dark: Bool) {
+                cases.append((MenuBarRender.image(gauges: g, tokens: t, dark: dark, style: style), dark))
+            }
+            add(one, nil, dark: true)
+            add(one, "2.85M", dark: true)
+            add(mixed, "2.85M", dark: true)
+            add(hot, nil, dark: true)
+            add(staleSet, nil, dark: true)
+            add(hot, nil, dark: false)
+            add(staleSet, nil, dark: false)
+        }
         let scale: CGFloat = 6
-        let rowH = (cases.map(\.size.height).max() ?? 16) * scale
-        let width = (cases.map(\.size.width).max() ?? 100) * scale
+        let rowH = (cases.map(\.image.size.height).max() ?? 16) * scale
+        let width = (cases.map(\.image.size.width).max() ?? 100) * scale + 20
         let gap: CGFloat = 10
         let out = NSImage(size: NSSize(width: width, height: rowH * CGFloat(cases.count) + gap * CGFloat(cases.count + 1)))
         out.lockFocus()
-        NSColor(white: 0.13, alpha: 1).setFill()
+        NSColor(white: 0.5, alpha: 1).setFill()
         NSRect(origin: .zero, size: out.size).fill()
-        for (i, label) in cases.enumerated() {
+        for (i, item) in cases.enumerated() {
             let y = gap + (rowH + gap) * CGFloat(cases.count - 1 - i)
-            label.draw(in: NSRect(x: gap, y: y, width: label.size.width * scale, height: rowH))
+            (item.dark ? NSColor(white: 0.13, alpha: 1) : NSColor(white: 0.93, alpha: 1)).setFill()
+            NSRect(x: 0, y: y - gap / 2, width: width, height: rowH + gap).fill()
+            item.image.draw(in: NSRect(x: gap, y: y, width: item.image.size.width * scale, height: rowH))
         }
         out.unlockFocus()
         if let tiff = out.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff),

@@ -10,26 +10,52 @@ import AppKit
 enum MenuBarRender {
     /// One limit gauge to composite into the menu-bar label. `period` is the
     /// rolling-window text ("5h"/"7d") — Claude's are fixed, Codex's are the
-    /// real observed durations threaded in by the caller.
+    /// real observed durations threaded in by the caller. `stale` (source error
+    /// or reset time passed) renders gray instead of in severity color.
     struct Gauge {
         let origin: UsageOrigin
         let period: String
         let pct: Int
+        var stale = false
+    }
+
+    /// "dial" = dial + % (original look, default); "percent" = brand mark +
+    /// colored percentage, no dial.
+    enum GaugeStyle: String {
+        case dial, percent
+        static let key = "MenuBarGaugeStyle"
+        static var stored: GaugeStyle {
+            GaugeStyle(rawValue: UserDefaults.standard.string(forKey: key) ?? "") ?? .dial
+        }
+    }
+
+    /// The period suffix is only needed to tell apart two windows of the SAME
+    /// provider (both Claude windows share a mark); a lone gauge per provider
+    /// is identified by its mark alone.
+    static func showsPeriod(_ gauge: Gauge, in gauges: [Gauge]) -> Bool {
+        gauges.filter { $0.origin == gauge.origin }.count > 1 && !gauge.period.isEmpty
+    }
+
+    /// The label read as a sentence, e.g. "Claude 5h limit 28 percent, Codex limit
+    /// 48 percent (stale), 2.85M tokens today".
+    static func accessibilityLabel(gauges: [Gauge], tokens: String?) -> String {
+        var parts = gauges.map { g -> String in
+            let name = g.origin.displayName
+            let window = showsPeriod(g, in: gauges) ? " \(g.period)" : ""
+            return "\(name)\(window) limit \(g.pct) percent\(g.stale ? " (stale)" : "")"
+        }
+        if let tokens { parts.append("\(tokens) tokens today") }
+        return parts.isEmpty ? "TokenScope" : parts.joined(separator: ", ")
     }
 
     @MainActor
-    static func image(gauges: [Gauge], tokens: String?, dark: Bool) -> NSImage {
-        // The brand mark always identifies the provider; the rolling-period text
-        // ("5h"/"7d") is only needed to disambiguate when more than one window
-        // is shown (e.g. Claude session + weekly, which share a mark).
-        let labelPeriod = gauges.count > 1
+    static func image(gauges: [Gauge], tokens: String?, dark: Bool,
+                      style: GaugeStyle = .dial) -> NSImage {
         var segments: [AnyView] = []
         for gauge in gauges {
             segments.append(AnyView(gaugeItem(
-                origin: gauge.origin,
-                fraction: Double(gauge.pct) / 100,
-                period: labelPeriod ? gauge.period : nil,
-                pct: gauge.pct)))
+                gauge, period: showsPeriod(gauge, in: gauges) ? gauge.period : nil,
+                dark: dark, style: style)))
         }
         if let t = tokens {
             segments.append(AnyView(Text(t).font(.system(size: 12, weight: .medium)).monospacedDigit()))
@@ -52,16 +78,31 @@ enum MenuBarRender {
         renderer.scale = 2   // retina menu bar
         let img = renderer.nsImage ?? NSImage(size: NSSize(width: 1, height: 1))
         img.isTemplate = false   // keep baked colors; don't let the bar monochrome it
+        img.accessibilityDescription = accessibilityLabel(gauges: gauges, tokens: tokens)
         return img
     }
 
     @ViewBuilder
-    private static func gaugeItem(origin: UsageOrigin, fraction: Double, period: String?, pct: Int) -> some View {
-        HStack(spacing: 3) {
-            Image(nsImage: MenuBarGauge.image(fraction: fraction))
-            BrandMarkView(origin: origin, size: 11)
-            Text(period.flatMap { $0.isEmpty ? nil : "\($0) \(pct)%" } ?? "\(pct)%")
-                .font(.system(size: 12, weight: .medium)).monospacedDigit()
+    private static func gaugeItem(_ gauge: Gauge, period: String?, dark: Bool,
+                                  style: GaugeStyle) -> some View {
+        let text = period.map { "\($0) \(gauge.pct)%" } ?? "\(gauge.pct)%"
+        switch style {
+        case .dial:
+            HStack(spacing: 3) {
+                Image(nsImage: MenuBarGauge.image(fraction: gauge.stale ? nil : Double(gauge.pct) / 100))
+                BrandMarkView(origin: gauge.origin, size: 11)
+                Text(text).font(.system(size: 12, weight: .medium)).monospacedDigit()
+                    .foregroundStyle(gauge.stale ? Color.secondary : Color.primary)
+            }
+        case .percent:
+            let color = gauge.stale
+                ? Color.secondary
+                : LimitColors.text(LimitSeverity(utilization: Double(gauge.pct)), dark: dark)
+            HStack(spacing: 3) {
+                BrandMarkView(origin: gauge.origin, size: 11)
+                Text(text).font(.system(size: 12, weight: .semibold)).monospacedDigit()
+                    .foregroundStyle(color)
+            }
         }
     }
 }

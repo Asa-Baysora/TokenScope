@@ -5,8 +5,10 @@ import Foundation
 /// owns one instance and feeds it every line.
 ///
 /// Rules (see docs/REFERENCE.md §6.1):
-/// - A message with a `stop_reason` carries final usage → `.exact`.
-/// - A message that never gets one (it ends in `tool_use`) keeps the
+/// - A message with a `stop_reason` carries final usage → `.exact`. A line without
+///   one is never `.exact` for any provider (status `.running`; see below).
+/// - `usage.output_tokens_details.thinking_tokens` (a SUBSET of output) → `reasoningTokens`.
+/// - A message that never gets one (rare: ~6 of 17k measured) keeps the
 ///   `message_start` snapshot (output_tokens ~1–10) on every line. Claude Code
 ///   writes ONE content block per line, so content size is accumulated per
 ///   `message.id:requestId` across lines and the event is
@@ -38,6 +40,18 @@ struct ClaudeTranscriptParser {
     }
     private var acc: [String: Acc] = [:]
     private var lastTimestamp: [String: Date] = [:]   // per file
+    private var projects = ProjectResolver()
+    private var interned: [String: String] = [:]
+
+    /// One shared String per distinct agent type / branch (a handful of values
+    /// repeated on ~17k events).
+    private mutating func intern(_ s: String?) -> String? {
+        guard let s, !s.isEmpty else { return nil }
+        if let hit = interned[s] { return hit }
+        if interned.count > 2_048 { interned.removeAll(keepingCapacity: true) }
+        interned[s] = s
+        return s
+    }
 
     private static let isoFrac: ISO8601DateFormatter = {
         let f = ISO8601DateFormatter()
@@ -55,13 +69,23 @@ struct ClaudeTranscriptParser {
     /// A finalized (exact) line is never capped — it is the API's own count.
     static let maxEstimatedOutput = 128_000
 
+    static func relativePath(_ path: String, root: String?) -> Substring {
+        guard let root, !root.isEmpty else { return path[...] }
+        let prefix = root.hasSuffix("/") ? root : root + "/"
+        // Keep a leading "/" so "<root>/subagents/x.jsonl" still matches "/subagents/".
+        return path.hasPrefix(prefix) ? path[path.index(path.startIndex, offsetBy: prefix.count - 1)...] : path[...]
+    }
+
     static func estimateTokens(chars: Int) -> Int {
         (chars + charsPerToken - 1) / charsPerToken
     }
 
     /// `fileKey` identifies the file for timestamp carry-forward; `mtime` is
     /// consulted lazily, only when no earlier timestamp exists.
-    mutating func parse(_ data: Data, fileKey: String, fileSession: String,
+    /// `root` (the transcript root the file lives under) makes the `/subagents/` path test run on
+    /// the path RELATIVE to the root, so a root that itself sits under a `subagents` directory
+    /// does not flag every transcript. nil = test the whole `fileKey`.
+    mutating func parse(_ data: Data, fileKey: String, fileSession: String, root: String? = nil,
                         mtime: () -> Date?) -> [Observation] {
         guard let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return [] }
 
@@ -98,19 +122,32 @@ struct ClaudeTranscriptParser {
         let reqId = obj["requestId"] as? String ?? ""
         let key = "\(msgId ?? UUID().uuidString):\(reqId)"
         let session = obj["sessionId"] as? String ?? fileSession
-        let project = (obj["cwd"] as? String).map { URL(fileURLWithPath: $0).lastPathComponent }
+        let project = (obj["cwd"] as? String).map { projects.project(forCwd: $0) }
+        let isSubagent = obj["isSidechain"] as? Bool == true || obj["agentId"] is String
+            || Self.relativePath(fileKey, root: root).contains("/subagents/")
+        let agentType = intern(obj["attributionAgent"] as? String)
+        let gitBranch = intern(obj["gitBranch"] as? String)
         let provider = UsageOrigin.classifyClaudeCode(model: model)
 
         func int(_ d: [String: Any], _ k: String) -> Int { (d[k] as? NSNumber)?.intValue ?? 0 }
 
         var output = int(usage, "output_tokens")
         var accuracy = MetricAccuracy.exact
+        var status = CallStatus.succeeded
         let finalized = (msg["stop_reason"] as? String).map { !$0.isEmpty } ?? false
         if finalized {
             acc[key] = nil
-        } else if provider == .claudeCode, msgId != nil {
-            // Ollama-routed Claude Code is left exact: the proxy shadowing match
-            // requires an exact transcript twin and Ollama reports real counts.
+        } else {
+            // A line without stop_reason is a streaming snapshot for EVERY provider:
+            // never `.exact`, and `.running`, so `EventReconciler` ranks any finalized
+            // line above it before comparing token sums (an Ollama-routed
+            // `message_start` prompt estimate used to beat the final line).
+            accuracy = .estimated
+            status = .running
+        }
+        if !finalized, provider == .claudeCode, msgId != nil {
+            // Only native Claude gets the content-size output estimate; an
+            // Ollama-routed non-final line keeps its observed counts, flagged estimated.
             var a = acc[key] ?? Acc()
             if let blocks = msg["content"] as? [[String: Any]] {
                 for b in blocks {
@@ -121,8 +158,12 @@ struct ClaudeTranscriptParser {
             if acc.count > 50_000 { acc.removeAll(keepingCapacity: true) }  // bound memory
             acc[key] = a
             output = max(output, min(Self.estimateTokens(chars: a.chars), Self.maxEstimatedOutput))
-            accuracy = .estimated
         }
+
+        let usageDetails = usage["output_tokens_details"] as? [String: Any]
+        let cacheCreation = usage["cache_creation"] as? [String: Any]
+        let cache1h = min(cacheCreation.map { int($0, "ephemeral_1h_input_tokens") } ?? 0,
+                          int(usage, "cache_creation_input_tokens"))
 
         var out = [Observation(
             event: UsageEvent(
@@ -131,7 +172,10 @@ struct ClaudeTranscriptParser {
                 inputTokens: int(usage, "input_tokens"), outputTokens: output,
                 cacheReadTokens: int(usage, "cache_read_input_tokens"),
                 cacheCreationTokens: int(usage, "cache_creation_input_tokens"),
-                reasoningTokens: 0, tokenAccuracy: accuracy),
+                reasoningTokens: usageDetails.map { int($0, "thinking_tokens") } ?? 0,
+                tokenAccuracy: accuracy, status: status,
+                isSubagent: isSubagent, agentType: agentType, gitBranch: gitBranch,
+                cacheCreation1hTokens: cache1h),
             dedupKey: key)]
 
         if let its = usage["iterations"] as? [[String: Any]] {
@@ -145,7 +189,8 @@ struct ClaudeTranscriptParser {
                     cacheReadTokens: int(it, "cache_read_input_tokens"),
                     cacheCreationTokens: int(it, "cache_creation_input_tokens"),
                     reasoningTokens: 0, tokenAccuracy: .exact,
-                    finishReason: Self.advisorFinishReason)
+                    finishReason: Self.advisorFinishReason,
+                    isSubagent: isSubagent, agentType: agentType, gitBranch: gitBranch)
                 out.append(Observation(event: ev, dedupKey: "\(key):iter\(i)"))
             }
         }

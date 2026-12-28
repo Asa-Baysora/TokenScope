@@ -10,9 +10,10 @@ final class UsageStore: ObservableObject {
     @Published private(set) var events: [UsageEvent] = [] {
         didSet { todayCache = nil }
     }
-    /// menu-bar "tokens today" (input + output), valid for one calendar day and
-    /// until `events` next mutates. Not published: it is derived state.
-    private var todayCache: (dayStart: Date, tokens: Int)?
+    /// menu-bar "tokens today", valid for one calendar day and until `events` next
+    /// mutates. Holds both definitions (fresh input + output, and that plus cache) so the
+    /// `ChartIncludeCache` setting can flip without a rescan. Not published: derived state.
+    private var todayCache: (dayStart: Date, fresh: Int, withCache: Int)?
     private var midnightTimer: Timer?
     @Published private(set) var liveCalls: [LiveCall] = []
     @Published var proxyStatus = "proxy starting…"
@@ -68,6 +69,13 @@ final class UsageStore: ObservableObject {
     let upstreamPort: UInt16
 
     private var eventIDByDedupKey: [String: UUID] = [:]
+    /// dedup key → the stored event's timestamp. A dedup replacement keeps the
+    /// first-seen timestamp (`EventReconciler.replacement`), so it never changes while
+    /// the key lives; with the (sorted) `events` array it turns "find the event for this
+    /// key" into a binary search + a scan of the equal-timestamp run (`indexOfEvent`)
+    /// instead of a linear `firstIndex` over ~17k events per live transcript line.
+    /// Written beside every `eventIDByDedupKey` write; pruned when trim folds events.
+    private var eventStampByKey: [String: Date] = [:]
     /// event id → journal key, for the persisted local events (proxy / Desktop / LM
     /// Studio) currently in `events`. Lets a shadow decision be written back.
     private var journalKeyByID: [UUID: String] = [:]
@@ -265,23 +273,20 @@ final class UsageStore: ObservableObject {
             // 2. Keys already in the store: in-place replace when incoming is stronger.
             var fresh: [UsageEvent] = []
             fresh.reserveCapacity(unique.count)
-            var indexByID: [UUID: Int]?
             for item in unique {
                 guard let existingID = self.eventIDByDedupKey[item.dedupKey] else {
                     fresh.append(item.event)
                     self.eventIDByDedupKey[item.dedupKey] = item.event.id
+                    self.eventStampByKey[item.dedupKey] = item.event.timestamp
                     continue
                 }
-                if indexByID == nil {
-                    var m: [UUID: Int] = [:]
-                    m.reserveCapacity(self.events.count)
-                    for (i, e) in self.events.enumerated() { m[e.id] = i }
-                    indexByID = m
-                }
-                guard let index = indexByID?[existingID] else {
+                // `events` is not touched between lookups except in-place replacements
+                // (same slot, same timestamp), so each lookup is a binary search.
+                guard let index = self.indexOfEvent(id: existingID, key: item.dedupKey) else {
                     // Key map points at an event that is gone (folded); treat as new.
                     fresh.append(item.event)
                     self.eventIDByDedupKey[item.dedupKey] = item.event.id
+                    self.eventStampByKey[item.dedupKey] = item.event.timestamp
                     continue
                 }
                 let existing = self.events[index]
@@ -299,6 +304,19 @@ final class UsageStore: ObservableObject {
         }
     }
 
+    /// Index of the event with `id` in `events`, or nil when it is gone (folded).
+    /// O(log n + ties) via the sorted array and the key's first-seen timestamp; a key
+    /// with no recorded stamp falls back to a linear scan (correctness first).
+    private func indexOfEvent(id: UUID, key: String) -> Int? {
+        guard let stamp = eventStampByKey[key] else { return events.firstIndex { $0.id == id } }
+        var i = EventRange.firstIndex(in: events, timestamp: { $0.timestamp }, atOrAfter: stamp)
+        while i < events.count, events[i].timestamp == stamp {
+            if events[i].id == id { return i }
+            i += 1
+        }
+        return nil
+    }
+
     private func mergeChronologically(_ incoming: [UsageEvent]) {
         guard !incoming.isEmpty else { return }
         events = EventMerge.merge(events, incoming)
@@ -309,7 +327,7 @@ final class UsageStore: ObservableObject {
             guard !self.isFolded(incoming) else { return }
             var event = incoming
             if let existingID = self.eventIDByDedupKey[dedupKey],
-               let index = self.events.firstIndex(where: { $0.id == existingID }) {
+               let index = self.indexOfEvent(id: existingID, key: dedupKey) {
                 let existing = self.events[index]
                 // Keeps the first-seen timestamp and the shadowed flag, so the slot
                 // stays in sorted position (see EventReconciler.replacement).
@@ -321,6 +339,7 @@ final class UsageStore: ObservableObject {
             } else {
                 self.appendEvent(event)
                 self.eventIDByDedupKey[dedupKey] = event.id
+                self.eventStampByKey[dedupKey] = event.timestamp
             }
             if persist { self.journalKeyByID[event.id] = dedupKey }
             self.reconcileDuplicates(around: event)
@@ -628,6 +647,7 @@ final class UsageStore: ObservableObject {
         guard r.folded > 0 else { return }
         events = w.events
         eventIDByDedupKey = w.keyIDs
+        eventStampByKey = eventStampByKey.filter { w.keyIDs[$0.key] != nil }
         history = w.history
         rootHistoryCompleteThrough = w.rootThrough
         historyCompleteThrough = w.rootThrough.values.min() ?? w.claudeThrough
@@ -776,6 +796,7 @@ final class UsageStore: ObservableObject {
         }
         events = split.live.values.sorted { $0.timestamp < $1.timestamp }
         eventIDByDedupKey = Dictionary(uniqueKeysWithValues: split.live.map { ($0.key, $0.value.id) })
+        eventStampByKey = Dictionary(uniqueKeysWithValues: split.live.map { ($0.key, $0.value.timestamp) })
         journalKeyByID = Dictionary(split.live.map { ($0.value.id, $0.key) }, uniquingKeysWith: { a, _ in a })
         var keep = split.live
         for held in pendingAged { keep[held.key] = held.event }
@@ -894,7 +915,10 @@ final class UsageStore: ObservableObject {
             .map { (model: $0.key, totals: $0.value) }
     }
 
-    func sessions(in period: StatsPeriod) -> [SessionAgg] {
+    /// Sessions in the period, biggest first. Ranked by the same token quantity
+    /// the Usage rows display (`includeCache` mirrors the chart's cache setting),
+    /// ties broken by most recent activity.
+    func sessions(in period: StatsPeriod, includeCache: Bool = true) -> [SessionAgg] {
         var by: [String: SessionAgg] = [:]
         for e in events(in: period) {
             let sessionID = e.sessionId ?? "activity"
@@ -909,7 +933,14 @@ final class UsageStore: ObservableObject {
             agg.models.insert(e.model)
             by[key] = agg
         }
-        return by.values.sorted { $0.lastActivity > $1.lastActivity }
+        func size(_ a: SessionAgg) -> Int {
+            a.totals.input + a.totals.output
+                + (includeCache ? a.totals.cacheRead + a.totals.cacheCreate : 0)
+        }
+        return by.values.sorted {
+            let (l, r) = (size($0), size($1))
+            return l == r ? $0.lastActivity > $1.lastActivity : l > r
+        }
     }
 
     /// Chart tokens for one event. Cache reads/writes are context actually
@@ -1010,32 +1041,45 @@ final class UsageStore: ObservableObject {
         return out
     }
 
-    private func sessionTitle(for key: String, sample e: UsageEvent) -> String {
+    /// AI title, then summary (unless it is Claude's "continued from a previous
+    /// conversation" boilerplate), then `<project> · <start HH:mm>` — never a
+    /// bare hex session id. `e` is the session's first event in the period, so
+    /// its timestamp is the (period-local) start time.
+    func sessionTitle(for key: String, sample e: UsageEvent) -> String {
         if e.source == .proxy { return "Ollama (direct)" }
         if e.source == .ollamaDesktop { return "Ollama Desktop" }
-        if let name = sessionNames[key] { return name }
-        if e.provider == .lmStudio { return "LM Studio · \(e.model)" }
-        if e.provider == .codex {
-            return e.projectName.map { "Codex · \($0)" } ?? "Codex session \(String(key.prefix(8)))"
+        if let name = sessionNames[key], !name.hasPrefix("This session is being continued") {
+            return name
         }
-        return "Session \(String(key.prefix(8)))"
+        if e.provider == .lmStudio { return "LM Studio · \(e.model)" }
+        let start = Self.sessionStartFmt.string(from: e.timestamp)
+        let owner = e.provider == .codex ? "Codex" : (e.projectName ?? "Session")
+        if e.provider == .codex, let project = e.projectName { return "Codex · \(project) · \(start)" }
+        return "\(owner) · \(start)"
     }
 
-    var menuTitle: String {
+    private static let sessionStartFmt: DateFormatter = {
+        let f = DateFormatter(); f.dateFormat = "HH:mm"; return f
+    }()
+
+    /// Menu-bar text. `includeCache` is the ONE app-wide token definition
+    /// (`ChartIncludeCache`): fresh input + output, plus cache reads/writes when on.
+    func menuTitle(includeCache: Bool) -> String {
         if let live = liveCalls.last, now.timeIntervalSince(live.lastUpdate) < 8 {
             return "↓\(Fmt.compact(live.outputTokens))"
         }
-        return Fmt.compact(todayTokens)
+        return Fmt.compact(todayTokens(includeCache: includeCache))
     }
 
-    /// Today's input + output, cached per (calendar day, events mutation).
-    private var todayTokens: Int {
+    /// Today's tokens under the chosen definition, cached per (calendar day, events mutation).
+    private func todayTokens(includeCache: Bool) -> Int {
         let dayStart = Calendar.current.startOfDay(for: Date())
-        if let c = todayCache, c.dayStart == dayStart { return c.tokens }
+        if let c = todayCache, c.dayStart == dayStart { return includeCache ? c.withCache : c.fresh }
         var t = Totals()
         for e in events(in: .today) { t.add(e) }
-        let tokens = t.input + t.output
-        todayCache = (dayStart, tokens)
-        return tokens
+        let fresh = t.input + t.output
+        let all = fresh + t.cacheRead + t.cacheCreate
+        todayCache = (dayStart, fresh, all)
+        return includeCache ? all : fresh
     }
 }

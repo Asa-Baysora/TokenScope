@@ -19,6 +19,7 @@ swiftc Sources/TokenScope/Models.swift \
   Sources/TokenScope/ProcessReaper.swift \
   Sources/TokenScope/Fmt.swift \
   Sources/TokenScope/PollSupport.swift \
+  Sources/TokenScope/LimitPace.swift \
   tools/verify-models.swift \
   -o "$cache_root/model-checks"
 "$cache_root/model-checks"
@@ -39,6 +40,7 @@ swiftc Sources/TokenScope/Models.swift \
   -o "$cache_root/lmstudio-checks"
 
 swiftc Sources/TokenScope/ClaudeProjectRoots.swift \
+  Sources/TokenScope/TranscriptWalk.swift \
   tools/verify-claude-roots.swift \
   -o "$cache_root/roots-checks"
 "$cache_root/roots-checks"
@@ -53,10 +55,19 @@ swiftc Sources/TokenScope/Models.swift \
 swiftc Sources/TokenScope/Models.swift \
   Sources/TokenScope/EventReconciler.swift \
   Sources/TokenScope/ClaudeTranscriptParser.swift \
+  Sources/TokenScope/ProjectResolver.swift \
   Sources/TokenScope/TranscriptIO.swift \
   tools/verify-transcript.swift \
   -o "$cache_root/transcript-checks"
 "$cache_root/transcript-checks"
+
+swiftc Sources/TokenScope/Models.swift \
+  Sources/TokenScope/ClaudeTranscriptParser.swift \
+  Sources/TokenScope/ProjectResolver.swift \
+  Sources/TokenScope/Pricing.swift \
+  tools/verify-pricing.swift \
+  -o "$cache_root/pricing-checks"
+"$cache_root/pricing-checks"
 
 swiftc Sources/TokenScope/Models.swift \
   Sources/TokenScope/CodexHistory.swift \
@@ -77,8 +88,13 @@ swiftc Sources/TokenScope/Models.swift \
   Sources/TokenScope/HTTPRequestScanner.swift \
   Sources/TokenScope/HTTPIdentityEncodingRewriter.swift \
   Sources/TokenScope/TranscriptWatcher.swift \
+  Sources/TokenScope/TranscriptWalk.swift \
   Sources/TokenScope/ClaudeProjectRoots.swift \
   Sources/TokenScope/ClaudeTranscriptParser.swift \
+  Sources/TokenScope/ProjectResolver.swift \
+  Sources/TokenScope/Pricing.swift \
+  Sources/TokenScope/UsageBreakdown.swift \
+  Sources/TokenScope/UsageStoreInsights.swift \
   tools/verify-store.swift \
   -o "$cache_root/store-checks"
 # Drives the real UsageStore against a scratch TOKENSCOPE_SUPPORT_DIR (never ~/Library).

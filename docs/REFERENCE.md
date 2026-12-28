@@ -156,8 +156,10 @@ Defined in `Models.swift`. All token integers; money/percent never here.
 `enum UsageOrigin: String, CaseIterable { claudeCode, codex, ollama, lmStudio }`
 - `displayName` → `"Claude"`, `"Codex"`, `"Ollama"`, `"LM Studio"`.
 - **Classification rule** (`classifyClaudeCode(model:)`): a Claude Code transcript
-  line is `.claudeCode` iff `model.lowercased().hasPrefix("claude")`, otherwise
-  `.ollama`. This is how "Claude Code pointed at Ollama" is attributed to Ollama even
+  line is `.claudeCode` iff `isClaudeModelID(model)` (case-insensitive prefix `claude`,
+  or the Bedrock/gateway forms `anthropic.claude…`, `<region>.anthropic.claude…` with a
+  short alphabetic region such as `us.`/`eu.`/`apac.`, and `anthropic/claude…`; never a
+  substring match), otherwise `.ollama`. **Known limitation:** the proxy-twin matchers require `provider == .ollama` on the transcript copy, so an Ollama-served model whose name looks like a gateway Claude id (`anthropic/claude-…`, `us.anthropic.claude-…`) is classified `.claudeCode` and no longer shadows its proxy copy (double count). Making the twin match provider-independent would let a real Claude call shadow an unrelated local call with the same output tokens within the window, so it is left as is. This is how "Claude Code pointed at Ollama" is attributed to Ollama even
   though the durable record is a Claude Code transcript. Codex and LM Studio never go
   through this path — they come only from their own watchers.
 
@@ -172,6 +174,13 @@ Defined in `Models.swift`. All token integers; money/percent never here.
 fields include token accuracy, operation, status, execution location, endpoint/request
 id, HTTP/finish/error category, duration breakdown, TTFT, and tokens/sec. Errors are
 sanitized categories only. The type is versioned-journal `Codable` and `Equatable`.
+Claude-transcript-only fields (decoded with `decodeIfPresent` defaults, so older journals
+load): `isSubagent` (`isSidechain` / `agentId` / a `subagents/` component in the transcript's path RELATIVE to its root, so a root that itself lives under a `subagents/` directory is not misflagged; advisor iteration events inherit the flag),
+`agentType` (`attributionAgent`, interned), `gitBranch` (interned), and
+`cacheCreation1hTokens` (a **subset** of `cacheCreationTokens`; the 5-minute share is the
+remainder). `projectName` is the git-resolved project (`ProjectResolver`: strips
+`/.claude/worktrees/<name>`, walks up to the nearest ancestor containing `.git`, never
+claiming `/` or `$HOME`; falls back to the last path component; cached per cwd).
 
 ### `LiveCall`
 `id, provider, model, inputTokens, outputTokens, outputAccuracy, operation, startedAt,
@@ -244,8 +253,18 @@ how it feeds the store → privacy → limitations.** Source file named in the h
 - **Poll discipline:** a `DispatchSourceTimer`, `deadline: .now()+3.0, repeating: 1.0`
   (starts 3s after launch, then every **1 s**). Tracks a per-file **byte offset**;
   only advances past **complete lines** (a trailing partial line is left for next
-  tick). Stats only recently-modified ("hot") files each tick; a full directory walk
-  runs every **10th** tick (the timer carries 0.3 s leeway, so the cadence is ~1 s, not exact; idle-CPU discipline — see [§15](#15-footprint-and-efficiency-invariants)).
+  tick). Stats only recently-modified ("hot") files each tick. Every **10th** tick runs a
+  discovery pass (the timer carries 0.3 s leeway, so the cadence is ~1 s, not exact;
+  idle-CPU discipline — see [§15](#15-footprint-and-efficiency-invariants)): an
+  INCREMENTAL `TranscriptWalk` (one raw `lstat` per known directory, `readdir` only of
+  directories whose mtime changed; new files/directories appear as a changed parent
+  mtime) plus a prune of cold files from the hot set (symlinked `.jsonl` files and symlinked directories are skipped
+  by both the walk and the startup enumerator: a link's `lstat` size is the link's, not the file's; a directory whose
+  `opendir` fails keeps its recorded state and known children and is retried on the next pass, never recorded as empty); an unconditional FULL walk (every
+  directory re-listed) runs at startup and every **300th** tick (~5 min,
+  `fullBackstopEveryTicks`). Every 10th-tick pass also raw-`lstat`s EVERY known transcript
+  (size + mtime): an append to a COLD file (idle >3 min; appends never change the directory
+  mtime) is read within ~10 s as before, and the hot set is recomputed from that stat.
 - **Byte pre-filters (before any JSON decode):** a line is decoded as a usage event
   only if it contains the literal bytes `"assistant"` (`assistantMarker`); title
   extraction keys off `"ai-title"`, `"summary"`, and a user marker (the first two are
@@ -280,11 +299,16 @@ how it feeds the store → privacy → limitations.** Source file named in the h
   bytes. 954 MB / 156k lines: 7.0 s / 1.5 GB RSS before, 1.9 s / 82 MB after.
 - **Usage parse:** decodes `type == "assistant"`, reads `message.model` and
   `message.usage.{input_tokens, output_tokens, cache_read_input_tokens,
-  cache_creation_input_tokens}` (logic in `ClaudeTranscriptParser.swift`, unit-tested by
+  cache_creation_input_tokens}` plus `output_tokens_details.thinking_tokens` →
+  `reasoningTokens` (a subset of output, never added to totals again) and
+  `cache_creation.ephemeral_1h_input_tokens` → `cacheCreation1hTokens` (logic in `ClaudeTranscriptParser.swift`, unit-tested by
   `tools/verify-transcript.swift`). Provider = `classifyClaudeCode(model:)`. **Skips
   `model == "<synthetic>"`** lines entirely.
-- **Unfinalized messages (estimated):** messages ending in `tool_use` never receive a
-  `stop_reason`; every line carries the `message_start` usage snapshot (output ~1–10)
+- **Unfinalized messages (estimated):** a line with no `stop_reason` is a streaming
+  snapshot for EVERY provider: `tokenAccuracy = .estimated`, `status = .running`, never
+  `.exact`. (Measured 2026-12: only 6 of 17,105 messages never get a `stop_reason`;
+  the older "about half" figure predates Claude Code writing final usage on tool_use
+  messages.) For such a message every line carries the `message_start` usage snapshot (output ~1–10)
   although the content holds thinking + text + tool input. Input/cache fields are
   correct. Claude Code writes one content block per line, so the parser accumulates
   content chars (text + thinking + compact-JSON tool input, de-duplicated by block)
@@ -294,8 +318,11 @@ how it feeds the store → privacy → limitations.** Source file named in the h
   `tokenAccuracy = .estimated` (`ClaudeTranscriptParser.charsPerToken`, measured ≈4
   chars/token on finalized messages). `EventReconciler` ranks `.exact` > `.estimated`
   before token sum, so a later finalized line replaces the estimate and an estimate
-  never downgrades an exact record. Ollama-routed transcripts (provider `.ollama`)
-  stay `.exact` (proxy shadowing requires an exact transcript twin). The UI already
+  never downgrades an exact record. A finalized observation also outranks a non-final one
+  before token sums are compared (a non-final Ollama-routed `message_start` prompt
+  estimate used to beat the final line). Ollama-routed non-final lines keep their observed
+  counts (no content estimate), flagged estimated/running; the proxy twin match needs an
+  exact transcript line, so a message that never finalizes cannot shadow its proxy copy. The UI already
   renders `.estimated` with the `~` prefix / "estimated tokens" tooltip.
 - **Advisor iterations:** finalized lines may carry `usage.iterations[]`; entries of
   type `message` sum to the top-level usage (not re-emitted), while other types
@@ -491,6 +518,13 @@ toggle + login-persistent setup is the planned feature pass.
   no org id → `"Couldn't find org ID in cookie"`; 401/403 →
   `"Cookie rejected (expired?) — re-copy it"`; other non-200 → `"HTTP <code>"`;
   bad JSON → `"Couldn't parse usage response"`; network → `"Network error: …"`.
+- **Pace (`LimitPace.swift`, in memory only):** each successful poll appends one
+  `LimitSample(at, utilization, resetsAt)` per window to a ring of ≤360 (`LimitSampleRing`;
+  a changed `resetsAt` beyond 60 s, or a utilization drop >1 pt, clears the ring — never
+  mixes two windows). `LimitsManager.pace(for: "five_hour")` computes on demand (not
+  published, no timers): least-squares slope over the last 60 min → `LimitPace(slopePerHour,
+  projectedFullAt, reachesBeforeReset)`; nil when <3 samples, <30 min of span, the samples span a
+  reset, or the slope ≤ 0. Checked in `tools/verify-models.swift`.
 - **Scope:** covers claude.ai web + desktop + Claude Code; **excludes Ollama**.
   Unofficial endpoint. Adapted from ClaudeUsageBar.
 
@@ -708,7 +742,13 @@ Exactly one copy is counted:
 - Codex events: `codex:<rollout stem>:<timestamp>:<total in/out>` (NOT file path/offset).
 - LM Studio: prediction id when present, else
   `"lmstudio:<ts>:<prompt>:<predicted>:<model>"`.
-- `eventIDByDedupKey` plus `EventReconciler` upgrades an existing record in place.
+- `eventIDByDedupKey` plus `EventReconciler` upgrades an existing record in place. The
+  slot is found with `eventStampByKey` (dedup key → first-seen timestamp, which a
+  replacement never changes): `indexOfEvent` binary-searches the sorted `events` to that
+  timestamp and scans the equal-timestamp run for the id (was a linear `firstIndex` over
+  ~17k events per live line, and a full id→index map per batch). The stamp map is written
+  beside every key-map write and pruned in `trim()`; a key with no stamp falls back to a
+  linear scan. Checked against a reference fold in `tools/verify-store.swift`.
 
 ### 7.6 Aggregates (computed on demand, no caches to invalidate)
 - `events(in:)` — filters to the period and **excludes shadowed**.
@@ -729,8 +769,11 @@ Exactly one copy is counted:
   `"Ollama Desktop"`; else the transcript
   title; LM Studio → `"LM Studio · <model>"`; Codex → `"Codex · <project>"` or
   `"Codex session <id8>"`; else `"Session <id8>"`.
-- `menuTitle` — a live `↓<compact output>` if a call updated within **8 s**, else
-  today's `input+output` compacted.
+- `menuTitle(includeCache:)` — a live `↓<compact output>` if a call updated within **8 s**,
+  else today's tokens compacted under the ONE app-wide token definition (`ChartIncludeCache`:
+  fresh input + output, plus cache reads/writes when on). The cache holds both variants per
+  (calendar day, events mutation); `TokenScopeApp` observes the setting so toggling it rebuilds
+  the bar bitmap.
 
 ### 7.7 Persistence & the clock
 - `usage-events-v2.jsonl` — versioned shared journal for non-replayable Ollama proxy,
@@ -740,6 +783,68 @@ Exactly one copy is counted:
 - `daily-history.json` — rewritten on each fold/backfill/replay-finish.
 - The 1 Hz clock timer runs **only while `liveCalls` is non-empty**
   (`startTickingIfNeeded`) and stops itself when they drain — no idle wakeups.
+
+### 7.8 Pricing — `Pricing.swift`
+API-equivalent LIST prices (not subscription cost), pure and table-driven;
+`Pricing.cost(of:) -> Double?` returns **nil ("unpriced")** for any model not in
+`Pricing.table` and for every non-Claude provider (local models cost $0 and are never
+priced from Claude's table). `Pricing.asOf` is the price date. Cache writes: 5-minute TTL
+= 1.25× input, 1-hour = 2× input (split by `cacheCreation1hTokens`; events recorded before
+that field existed price as 5-minute writes, a floor). Reasoning is a subset of output, never
+added again. Advisor events (" (advisor)") price as their base model; a `[1m]` suffix and case are
+ignored; Bedrock/gateway ids are unpriced. Estimated-output events yield a floor cost.
+
+| Model | in / out / cache read ($/MTok) | Validation vs Claude Code `cost-state` |
+|---|---|---|
+| fable-5-2 | 8 / 40 / 0.20 | aggregate: 5/5 rows ≤2% (n small; no per-call-matchable session) |
+| fable-5-1 | 10 / 50 / 0.25 | per-call: 8/8 sessions ≤2% (max 1.1%); aggregate 47/49 rows, median 1.0000 |
+| opus-5-5 | 4 / 20 / 0.20 | per-call: 32/32 exact; aggregate 148/151 rows, median 1.0000 |
+| opus-5 | 5 / 25 / 0.50 | aggregate: 22/22 rows ≤0.13% |
+| opus-4-8 | 5 / 25 / 0.50 | aggregate: 2/2 rows exact (thin evidence) |
+| sonnet-5-5 | 2 / 10 / 0.10 | per-call: 41/42 sessions ≤2% (max 4.6%); aggregate 72/78, median 1.0000 |
+| sonnet-5 | 2 / 10 / 0.20 | aggregate: 9/9 rows exact |
+| haiku-5-5 | 0.10 / 0.50 / 0.01 | flat fails (0/26); **prompt > 100,000 tokens ⇒ every class ×5, per call: 26/26 sessions ≤2%** (boundary is `>`; the exact 100,000 edge is untested) |
+
+`claude-opus-5-6` and `claude-sonnet-5-6` are absent from the table on purpose (Claude Code
+itself marks them unknown-cost): unpriced. Residual aggregate outliers are multi-million-token
+session totals where the TTL split cannot be reconstructed exactly. Method: per session ×
+model, Claude Code's own token counts plus the transcript-derived 1h share, compared with
+`costUSD`; sessions with `hasUnknownModelCost` excluded. `tools/verify-pricing.swift` is the pure
+regression (rates, TTL split, tier edge, advisor, unpriced cases).
+
+### 7.9 On-demand insights — `UsageStoreInsights.swift`, `UsageBreakdown.swift`
+Computed when called (no timers, no publishing, no caches) from the sorted `events` window via
+`EventRange`; shadowed events excluded. `UsageBreakdown` = fresh input / output / cache read /
+cache write 5m / 1h / reasoning (subset of output) / calls / estimatedCalls / `costUSD` (priced
+calls only) / `unpricedCalls` (Claude + Codex calls `Pricing` can't price; local models are $0,
+not unpriced). API: `breakdown(in:provider:)`, `delegation(in:)` (main vs subagent, by model,
+`subagentCounterfactual` — an ESTIMATE: non-advisor subagent tokens at the main-thread model's
+rates vs at their own rates), `projects(in:provider:)` (per resolved project with per-branch split),
+`activeSessions(since:)` (fresh + cache + estimated-call counts), `previousPeriodRange(for:calendar:)` /
+`previousPeriodTotals(for:provider:)` / `previousPeriodTokenTotals(for:provider:)` (tokens only, no
+pricing; used by the summary comparison line) (Today → the same wall-clock span yesterday, i.e. `now`
+minus one CALENDAR day clamped to yesterday's bounds, so DST days neither overlap nor drift an hour;
+7 days → the contiguous preceding window of equal length; nil when that window starts before
+`eventsCutoff` or before ANY history watermark (Claude per root / floor, Codex) — folded events would make
+the comparison partial — so always nil for 28 days),
+`advisorTotals(in:)` (consults, usage, mean prompt size per consult), `events(from:to:)`.
+`topProject(in:includeCache:)` is a one-dictionary pass for the Usage chip (the full
+`projects(in:)` costs about 4.7x as much, measured, and only the Projects drill-in needs it).
+`Pricing.rates(forModel:)` / `baseModelID` are memoized by model string (pure, lock-protected, capped),
+and `projects` prices each event once for its project and branch rows. `ActiveSession.title`
+uses `sessionTitle(for:sample:)` (the sessions-list rule; its "<project> · HH:mm" fallback uses
+the first event inside the queried span). Checked in `tools/verify-store.swift` §6.
+
+**One token definition (UI).** "Tokens" = fresh input + output, plus cache reads and writes when
+`ChartIncludeCache` is on. The menu bar, Usage headline, provider bars/rows, model rows, projects,
+sessions and History models all use it (`MenuView.tokens(_:)`); the headline names the unit
+("tokens in/out" / "tokens incl. cache"). Dollars are always "≈ $X API-equivalent" estimates at
+public list prices as of `Pricing.asOf`; unpriced Claude/Codex calls are counted ("· N calls
+unpriced"), a slice with nothing priceable (local models) shows nothing, never $0. Every total that
+includes calls with estimated output (`UsageBreakdown.estimatedCalls` / `Totals.estimated`) is prefixed
+`~` with an explanatory `.help` (headline, provider bars and rows, model rows, project/branch rows, the
+top-project chip, main/subagent rows, History models, session and active-session rows); dollar figures
+built from those calls are floors and the ≈ $ line's `.help` says so.
 
 ---
 
@@ -800,9 +905,43 @@ below it on every facet because "how close to the wall" is the primary glance.
 The rail is data-driven: only available Codex primary/secondary and Claude 5h/7d
 windows render. One to four cells divide the full width equally, so a missing window
 leaves no hole. Display order is Codex primary → Codex secondary → Claude 5h → Claude
-7d. `NEAREST` is computed from the highest available utilization. With no windows, a
-single compact connect/awaiting row replaces the cells. Color thresholds everywhere
-are `<60%` green, `60...85%` amber, and `>85%` red.
+7d. The nearest cell (highest non-stale utilization) is marked by its tint plus a 1.5 pt
+stroke in the severity color. With no windows, a single 81 pt connect/awaiting row
+("Connect claude.ai / ChatGPT to show limits ›", links to Settings → Connections)
+replaces the cells; it keeps the populated rail's height so the popup never resizes.
+
+Each cell: window label (11 pt), percentage, 3 pt bar, and a 10 pt `.secondary` reset
+line from `LimitRailPresentation.resetText` — `resets in 1h 59m` under 24 h, else
+`resets Fri 09:00` (weekday + local 24 h time). Fill colors (`LimitColors.fill`): `<60%`
+green, `60...85%` amber, `>85%` red. Percentage TEXT uses darker light-mode variants
+(`LimitColors.text`: #1E7B3C / #9A5A00 / #C42B30) because the bright fills fail contrast
+on white; dark mode keeps the bright colors.
+
+**Pace line.** Claude cells whose `LimitsManager.pace(for:)` projects 100% **before the window
+resets** (`reachesBeforeReset == true`) add a second 10 pt amber (`LimitColors.text(.warning)`) line under
+the reset line from `LimitRailPresentation.paceText`: `→100% ~15:40` (local time; another day:
+`→100% Fri 12:40`, no `~`, to fit ~85 pt at four cells; more than 6 days away: the date only, `→100% 31 Dec`,
+so a weekday is never ambiguous). When the projection lands after the reset, or the reset time is unknown,
+there is no pace line at all (a moment that can never happen is not shown). Nothing when pace is nil or the
+cell is stale. All cells share the compact spacing (top 8, bottom 5) so labels stay aligned; the rail stays
+81 pt. Fixture: `SNAPSHOT_PACE=1`.
+
+**Stale readings.** `LimitRailReading.staleCause` (`stale` = non-nil) comes from
+`LimitRailPresentation.staleCause(resetsAt:fault:now:)` (pure, `now` injected), where `fault` is the
+source's `LimitSourceFault` published by the claude.ai / ChatGPT cookie managers (`fault`, next to
+`errorMessage`; nil for the local Codex source). The managers keep the last `windows` on failure, so without
+this the rail would show an old percentage in full color. Causes, in priority order:
+1. `authentication` (401/403, missing org id, signed out): line `stale · reconnect`, tapping opens
+   Settings → Connections.
+2. `resetPassed` (`resetsAt` in the past with no newer reading): line `reset passed · awaiting update`
+   (wraps to two lines), no reconnect prompt, tapping does nothing special (a local Codex source has nothing
+   to reconnect; the next observation replaces the reading).
+3. `updateFailed` (network / HTTP 5xx / parse failures): shown only once the manager is in its
+   failure-backoff state (3 consecutive failures, `PollBackoff.isBackedOff`), line `last update failed`,
+   tapping opens Settings → Connections. A single failed poll after wake does not gray the rail.
+A stale cell renders at 45% opacity, percentage `.secondary`, is never "nearest", and the menu-bar
+gauges use the same rule (`isStale`). Staleness is evaluated whenever the view re-renders; there is no
+extra timer. Fixture: `SNAPSHOT_LIMITS=stale` shows all three causes.
 
 ### 9.2 The tab bar
 A **custom button row** (`HStack` of `Button`s), deliberately **not** a segmented
@@ -825,17 +964,31 @@ inline because `NSScrollView` is invisible to `ImageRenderer`. Tab/detail transi
 use a 150 ms ease-in-out animation and become immediate with Reduce Motion.
 
 ### 9.4 Activity (`now`) facet
-- **Now**: either "Idle — no call in flight" (gray dot) or, per live call,
-  provider/model/operation + `↑ input ↓ ~estimated-output`; plus loaded Ollama and LM
-  Studio models with provider and available runtime metadata.
-- **Latest calls** section: the **8** most recent **non-shadowed** events (not
-  period-scoped), including operation, failed state/HTTP code, accuracy marker, and
-  available duration or throughput.
+- **Now**: in-flight calls first (Ollama proxy only, with spinner; provider/model/operation +
+  `↑ input ↓ ~estimated-output`), then **Active in the last 15 min** from
+  `activeSessions(since:)` (up to 4 rows, `+ N more`): green dot under 2 min since the last call,
+  provider mark, session title (sessions-list fallback rule), project · relative time, and tokens ·
+  calls in that span under the one token definition (cache counted when `ChartIncludeCache` is on, same as
+  the Sessions drill-in; `ActiveSession` accumulates fresh and cache separately; `~` when any call's output
+  is estimated). "Idle" only when both are empty. Loaded Ollama/LM Studio
+  models follow.
+- **Latest calls**: up to **8** rows from the most recent **non-shadowed** events (not
+  period-scoped), found by walking `events` backwards (stops once 8 groups are complete).
+  Consecutive calls with the same provider, model, session and failed/not-failed outcome collapse into
+  one row (`× N`, summed tokens; running / unfinalized / succeeded do not split a group). A transcript event
+  still `.running` after 5 minutes (`UsageEvent.unfinalizedAfter`; the message never received a
+  `stop_reason`) is shown as `unfinalized` (tooltip: output is an estimate), not as running. Second line: operation · session title (project when no session).
+  Detail `↑in ↓out` (cache in `.help`), failed state/HTTP code, accuracy marker, and a single
+  call's duration/throughput.
 
 ### 9.5 Usage facet
 - Default resting facet. Plain-SwiftUI Today / 7 Days / 28 Days selector.
-- Large monospaced headline = fresh input/output plus cache when the cache preference
-  is enabled. Cost is intentionally absent until a real pricing table exists.
+- Large monospaced headline under the one token definition, with its unit beside it ("tokens
+  incl. cache" / "tokens in/out"). Under it one 11 pt `.secondary` line: `≈ $X API-equivalent`
+  (+ `· N calls unpriced`; `.help` explains list prices as of `Pricing.asOf`, subscription not
+  billed this way; when the slice has estimated-output calls the `.help` also says the figure is a floor) and `▲/▼ N% vs previous 7 days` / `vs same time yesterday` (only when
+  `previousPeriodTokenTotals` (tokens only, no pricing) is non-nil and non-empty; never for 28 days). They share one line when
+  short (`UsageFacetLayout.moneyLines`), else stack. Hidden by Settings → "Show API-equivalent $".
 - Compact provider bars lead to a provider/model detail facet. The set is
   **data-driven**: every origin enabled in Settings that has usage in the period, so
   Ollama and LM Studio appear alongside Claude Code and Codex. `splitMax` spans the
@@ -843,17 +996,17 @@ use a 150 ms ease-in-out animation and become immediate with Reduce Motion.
   with it. (They previously could not: the pair was hardcoded while the headline
   summed all four.) Origins with no usage in the period are omitted rather than
   holding an empty bar open, matching `providerTotalChip`'s `calls > 0` rule.
-- **Tokens over time** chart with a **Bars / Line** toggle (`UsageChartMode`, default
-  **bar**): per-**hour** for Today and per-**day** otherwise; `· incl. cache` in the
-  facet header when `ChartIncludeCache` is on.
-  - **Bars** (default): per-slot provider bars — **Stacked** or **Grouped**
-    (`BarChartStyle`), with **Hide weekends** on multi-day periods, an overlaid
-    trendline, and a per-slot `.help` breakdown. This is the richer view; its
-    drawing (`usageBarPlot`/`chartBars`) is shared with the legacy usage tab.
-  - **Line**: the smoothed sparkline with a computed peak annotation. The
-    Stacked/Grouped/Hide-weekends pills hide in this mode.
+- **Tokens over time** chart (`UsageChartMode`, default **bar**): per-**hour** for Today
+  and per-**day** otherwise; `· incl. cache` in the facet header when `ChartIncludeCache`
+  is on. The Bars/Line, Stacked/Grouped and Hide-weekends switches live in **Settings →
+  Usage chart** (plain pills; Stacked/Grouped only when ≥ 2 providers have data in the
+  period). The plot is ~85 pt tall with one provider, shrinking to a 44 pt floor (`UsageFacetLayout.minPlot`) as
+  provider bars take facet height (the chip row must never clip). The slot row shows
+  edge labels plus `peak <value> · <date>` (10 pt `.secondary`); the current, partial
+  hour/day bar is drawn at 50% opacity; the bar plot carries a spoken summary label.
+  With one provider the full-width bar collapses to a one-line legend.
 - **Provider/model drill-in**: one `providerRow` per provider (Claude, Codex, Ollama, LM
-  Studio), **two lines each**: name + call count on the first line (name at natural
+  Studio), omitting providers with no calls in the period, **two lines each**: name + call count on the first line (name at natural
   width — never a fixed column, which split "LM Studio"), metrics on their own indented
   line (`↑in +cache ↓out · reasoning`, every `Text` `fixedSize()`d so wide numbers can
   never wrap mid-word). Then up to **5** per-model rows (`+ N more models` beyond that).
@@ -862,10 +1015,35 @@ use a 150 ms ease-in-out animation and become immediate with Reduce Motion.
   displayed honestly: all-unmetered providers/models/sessions say **"tokens
   unavailable"** / **"no token data"**, mixed ones append `· N unmetered` — the UI
   never fabricates a `↑ 0 ↓ 0`. (Same rule `callDetail` applies in Latest calls.)
-- Bottom chips show fresh tokens, cache tokens, and the top attributed project.
+- Bottom chips: `fresh in/out`, `cache read`, `cache write`, and `top project` (resolved name,
+  tail-truncated, + its total; taps through to the **Projects** drill-in). Below them, the top 3
+  sessions of the period (dot, title, total; same ranking as the sessions drill-in) and
+  `All sessions ›`. The facet is a fixed 304 pt, so `UsageFacetLayout.plan` (pure, checked in
+  `verify-models`) gives the chart plot 44–85 pt and adds session rows only as far as they fit:
+  typically 1–2 with one provider, none with 2+ providers (then the link only, or nothing when even
+  the link does not fit; Sessions stays reachable from the Projects drill-in's `Sessions ›`).
+  The bar chart carries a dashed horizontal **average** line labelled `avg 72M/day` (completed
+  days; none for Today or Grouped bars).
+- **Projects drill-in** (`SNAPSHOT_DETAIL=projects`): projects ranked by the headline token
+  definition: total, share of period, calls, ≈ $, and its git branches nested (top 3 by tokens,
+  the rest as `+ N more branches`); top 8 projects.
+- **Providers drill-in, Claude:** `Main thread` / `Subagents` rows (tokens, share, calls, ≈ $),
+  an `Advisor` row (consults · ≈ $ · average context · "uncached"). Advisor iteration events inherit the
+  calling message's `isSubagent`, so a consult's tokens are counted in whichever thread made it (real
+  data: 115 of 205 consults came from subagents); the tooltips give the main / subagent consult counts
+  (`AdvisorSummary.inMainThread` / `inSubagents`). When subagents exist, one counterfactual line
+  "Subagent tokens at <mainModel> rates: ≈ $Y vs ≈ $X at their own rates (estimates)" — the same
+  tokens priced at list rates twice (main model's vs the models that actually ran them); nothing here is
+  a bill and it is not a savings claim. Advisor consults are excluded from BOTH sides; the line is omitted
+  when the main model or any compared subagent call is unpriced (`DelegationSummary.subagentCounterfactual`). Model rows: name, tokens, share of provider, then `↑ ↓ · calls ·
+  N% thinking · ≈ $`; ranked by the headline definition.
 - **Session drill-in**: an origin filter pill row (All / Claude / Codex / Ollama / LM Studio,
-  `SessionOriginFilter`), then up to **6** sessions (`+ N more`). Green dot = active in
-  the last **15 min**; titles are Claude Code's `/resume` names where available.
+  `SessionOriginFilter`), then up to **6** sessions (`+ N more`), **ranked by the tokens
+  shown** (`UsageStore.sessions(in:includeCache:)`, cache follows `ChartIncludeCache`;
+  ties by recency). Row: title (tail-truncated) + total (12 pt semibold mono, `fixedSize`)
+  / `project · relative time`; models and call count are in `.help`. Title: AI title →
+  summary (not "This session is being continued…") → `<project> · <start HH:mm>`, never a
+  bare session id. Green dot = active in the last **15 min**.
 
 ### 9.6 History facet
 - **Last 6 months**: a `26×7` heatmap (`weeks = 26`), 13 pt cells, 2 pt gaps, month
@@ -873,9 +1051,10 @@ use a 150 ms ease-in-out animation and become immediate with Reduce Motion.
   exact split. Cell **hue** = OKLab `blend(...)` weighted by each provider's share;
   **opacity** = `0.32 + 0.68·√(day/maxInWindow)` (0.32 floor for any non-zero day, 1.0
   at the busiest day). Zero days and future days render as faint gray / clear.
-- **Model performance**: up to five models ranked by observed calls. The shared
-  `PerformanceAggregator` reports median tokens/sec, TTFT, duration, and failure count
-  only where events actually contain each metric; unsupported values are never faked.
+- **Models · last 28 days**: up to five models (all providers) ranked by the headline token
+  definition: tokens, share, ≈ $ (or "unpriced"); `+ N more models`. Calls, in/out, cache split and
+  (where the runtime reports them) the `PerformanceAggregator` medians (tok/s, TTFT) are in `.help`;
+  unsupported metrics are never faked.
 
 ### 9.7 Settings facet
 Five resting rows drill into one settings panel at a time:
@@ -883,9 +1062,11 @@ Five resting rows drill into one settings panel at a time:
   (Cookie *recommended* vs Local sessions) with the matching cookie field or status;
   Ollama daemon + proxy-listener health and **Copy Ollama env**; LM Studio
   install/version/telemetry/API-server health. Each states its actual coverage.
-- **Menu bar shows:** five checkboxes → `MenuBarItems`, plus the relocated Quit action.
+- **Menu bar shows:** five checkboxes → `MenuBarItems` and the gauge-style pills
+  (`MenuBarGaugeStyle`). The root row's subtitle is built from the actual selection.
 - **Provider colors:** seven swatches + hex field per provider, Reset.
-- **Usage chart:** cache toggle and legacy supporting-detail visibility controls.
+- **Usage chart:** "Count cache in totals, chart & heatmap" and "Show API-equivalent $" toggles, chart switches (Bars/Line, Hide weekends, Stacked/Grouped),
+  and legacy supporting-detail visibility controls.
 - **Notifications:** Claude thresholds, Codex thresholds, Anthropic status changes,
   OpenAI status changes.
 
@@ -897,8 +1078,17 @@ no longer stack collapsible cards; advanced visibility controls remain available
 the Usage-chart settings detail. The pinned limit rail cannot be hidden.
 
 ### 9.9 Service status and Quit relocation
-Service status moved from the footer into the persistent header. Quit moved into the
-Menu-bar settings detail so removing the footer does not remove functionality.
+Service status moved from the footer into the persistent header. **Quit TokenScope** is
+the last row of the Settings root list. Root rows are separated by an explicit 0.5 pt
+`Rectangle` (a `Divider()` in an overlay drew a vertical line through the list).
+
+### 9.9a Type scale and accessibility
+`MenuView` text sizes: 10 (caption, axis/unit labels), 11 (secondary), 12 (body), 13 (row
+title), 15 (header, rail percentage), plus the 38 pt headline; nothing below 10 pt.
+`.tertiary` is only for decoration (chevrons); section headers, axis/unit labels and notes
+are `.secondary`. Rail cells, provider rows, session rows and call rows are single
+accessibility elements with full-sentence labels; the bar chart and heatmap carry text
+summaries; `BrandMarkView` is labeled with the provider name.
 
 ### 9.10 Snapshot rendering
 `MenuView(snapshotInline: true)` renders the active facet in the same fixed 304 pt
@@ -907,7 +1097,10 @@ viewport without `ScrollView`, because `NSScrollView` will not draw in `ImageRen
 coverage without changing production data sources. It waits (up to 30 s) for
 `store.replayComplete` (set by `replayFinished`), then settles 1.5 s for Codex/pollers,
 instead of a fixed 8 s sleep that under-waited on a first-run backfill. Env var semantics
-are unchanged. Usage-tab totals carry a leading `~` (+ tooltip) when any contributing
+are unchanged. Further switches: `SNAPSHOT_DETAIL=providers|sessions|projects`,
+`SNAPSHOT_PACE=1` (Claude rail cells get a pace fixture: 5h projects before its reset and shows the amber line; 7d projects after its reset and shows none), `SNAPSHOT_LIMITS=stale` (the three stale causes),
+`SNAPSHOT_SCROLL=<pt>` (shift the clipped facet up to inspect below the fold),
+`SNAPSHOT_TIMING=1` (prints the ImageRenderer view-render time). Usage-tab totals carry a leading `~` (+ tooltip) when any contributing
 call's output is estimated (`Totals.estimated`).
 
 ---
@@ -930,22 +1123,23 @@ call's output is estimated (`Totals.estimated`).
   Token count always shows if nothing else resolves, so the bar is never empty. A live
   `↓` counter replaces it while a proxied call streams. Codex gauges read whichever
   source is active (auto-prefer cookie when connected unless the user chose local).
+- **Gauge style** (`MenuBarGaugeStyle`, Settings → Menu bar shows): `dial` (default,
+  dial + brand mark + `%`) or `percent` (brand mark + severity-colored `%`, no dial; light
+  mode uses the darker `LimitColors.text` variants). The `5h`/`7d` suffix appears only
+  when the same provider shows more than once. A **stale** gauge (source error or reset
+  time passed — `LimitRailPresentation.isStale`) renders gray, evaluated when the scene
+  re-renders (no timer). The bitmap's `accessibilityDescription` and the label `Image`'s
+  `accessibilityLabel` read the values as a sentence
+  (`MenuBarRender.accessibilityLabel`). `--menubar` dumps both styles, light and dark
+  backdrops, and stale rows.
 - **The gauge** (`MenuBarGauge`): a ~250° dial (start 215°, sweep 250°), 20×15 canvas,
   neutral gray track always drawn; when connected, a filled arc + needle + hub tinted
   by the percent ramp. No fill/needle when disconnected (`fraction == nil`).
-- **The color ramp** (`LimitsManager.rgb/color/nsColor(forPercent:)`) — used by both the
-  header bars and the gauge:
-
-  | Percent | Color |
-  |---|---|
-  | `< 75` | solid green `(0.20, 0.78, 0.35)` |
-  | `75–80` | gradient green→yellow |
-  | `80–85` | solid yellow `(1.0, 0.80, 0.0)` |
-  | `85–90` | gradient yellow→red |
-  | `≥ 90` | solid red `(1.0, 0.23, 0.19)` |
-
-  (These color breakpoints — 75/80/85/90 — are **distinct** from the notification
-  threshold bands — 25/50/75/90 — below.)
+- **The color ramp** (`LimitsManager.rgb/color/nsColor(forPercent:)`) — one scale,
+  `LimitSeverity` (`LimitRailPresentation.swift`), shared by the rail, header bars and
+  gauge: `< 60%` green `#30B85C`, `60–85%` amber `#E8981B`, `> 85%` red `#E5484D`
+  (hard steps, no gradient). These breakpoints are **distinct** from the notification
+  threshold bands (25/50/75/90) below.
 
 ---
 
@@ -987,10 +1181,12 @@ View-bound; the rest are read directly.
 | `BarChartStyle` | String | `stacked` | chart stacked vs grouped (bar mode) |
 | `UsageChartMode` | String | `bar` | usage chart: `bar` (per-provider bars) vs `line` (sparkline) |
 | `HideWeekends` | Bool | `false` | weekend filter (daily views) |
-| `ChartIncludeCache` | Bool | `true` | include cache tokens in chart & heatmap |
+| `ChartIncludeCache` | Bool | `true` | THE token definition for every surface (menu bar, headline, provider/model/project/session rows, chart, heatmap); Settings label "Count cache in totals, chart & heatmap" |
+| `ShowAPIDollars` | Bool | `true` | show every ≈ $ API-equivalent figure; off hides them all (Settings → Usage chart → "Show API-equivalent $") |
 | `CollapsedSections` | String (CSV) | `""` | collapsed section ids |
 | `HiddenSections` | String (CSV) | `""` | hidden section ids |
 | `HiddenFrontPageOrigins` | String (CSV) | `""` | origins switched off for the front-page split (`Settings → Usage chart → Show on front page`); the headline total still counts every origin |
+| `MenuBarGaugeStyle` | String | `dial` | menu-bar gauge style: `dial` or `percent` |
 | `MenuBarItems` | String (CSV) | `tokens` | menu-bar gauges/count: `session,weekly,chatgptPrimary,chatgptSecondary,tokens` |
 | `SessionOriginFilter` | String | `all` | Sessions-list provider filter |
 
@@ -1008,7 +1204,7 @@ View-bound; the rest are read directly.
 | `ProxyPort` | Int | `11435` | proxy listen port |
 | `OllamaPort` | Int | `11434` | Ollama upstream port |
 | `IncludeCoworkSessions` | Bool | `true` | include the built-in Claude Cowork / Desktop agent-session root `~/Library/Application Support/Claude/local-agent-mode-sessions` (second root: after `~/.claude/projects`, before extras; only when the directory exists; deduped against `ExtraClaudeProjectDirs`). Treated like the primary root at launch (history replayed within the window); `audit.jsonl` files there are skipped because they duplicate the session/`subagents` transcripts. Labelled "Cowork" (`ClaudeProjectRoots.Kind`). `defaults write com.tokenscope IncludeCoworkSessions -bool false` to opt out; restart to apply. |
-| `ExtraClaudeProjectDirs` | [String] | `[]` | extra Claude Code transcript roots (absolute, `~` ok) for `CLAUDE_CONFIG_DIR` sessions (`<dir>/projects`); additive to `~/.claude/projects`, deduped after `~`/path standardisation, missing dirs skipped and re-checked on the 10 s full walk; entries are symlink-resolved, `<dir>` is mapped to `<dir>/projects` when that exists, `/` and `$HOME` are rejected. Restart TokenScope to import existing history from a newly added root; before restart only new activity is counted. History older than the 28-day window is never backfilled for roots added later. e.g. `defaults write com.tokenscope ExtraClaudeProjectDirs -array "~/Projects/local-llm-subagents/lean-config/projects"` |
+| `ExtraClaudeProjectDirs` | [String] | `[]` | extra Claude Code transcript roots (absolute, `~` ok) for `CLAUDE_CONFIG_DIR` sessions (`<dir>/projects`); additive to `~/.claude/projects`, deduped after `~`/path standardisation, missing dirs skipped and re-checked on the 10 s discovery pass; entries are symlink-resolved, `<dir>` is mapped to `<dir>/projects` when that exists, `/` and `$HOME` are rejected. Restart TokenScope to import existing history from a newly added root; before restart only new activity is counted. History older than the 28-day window is never backfilled for roots added later. e.g. `defaults write com.tokenscope ExtraClaudeProjectDirs -array "~/Projects/local-llm-subagents/lean-config/projects"` |
 | `CodexSource` | String | `""` (auto) | `local` \| `cookie` \| `""` |
 | `CodexMonitoringEnabled` | Bool | `true` | local Codex scan on/off |
 | `claude_session_cookie` | String | — | claude.ai cookie (secret) |
@@ -1086,10 +1282,13 @@ the release build and snapshot matrix remain intentionally skipped.
 .build/release/TokenScope --snapshot /tmp/menu.png
 SNAPSHOT_PERIOD=month SNAPSHOT_HIDE_WEEKENDS=1 .build/release/TokenScope --snapshot /tmp/menu-28d.png
 ```
-`--snapshot` boots the real services, waits **8 s** for replay, and renders the active
+`--snapshot` boots the real services, waits (up to 30 s) for `store.replayComplete`, then settles 1.5 s, and renders the active
 tab inline at 2× via `ImageRenderer`. Env overrides (pre-seed the matching prefs):
 `SNAPSHOT_PERIOD`, `SNAPSHOT_HIDE_WEEKENDS`, `SNAPSHOT_BAR_STYLE`, `SNAPSHOT_INCLUDE_CACHE`,
-`SNAPSHOT_TAB`, `SNAPSHOT_PROVIDER_{CLAUDE,CODEX,OLLAMA}`, `SNAPSHOT_APPEARANCE`.
+`SNAPSHOT_TAB`, `SNAPSHOT_PROVIDER_{CLAUDE,CODEX,OLLAMA}`, `SNAPSHOT_APPEARANCE`, plus
+`SNAPSHOT_DETAIL=providers|sessions|projects` and `SNAPSHOT_PANEL=<settings panel id>` (seeded into
+`MenuView.SnapshotSeed`, never read in the real app). Switches persist in the bare binary's
+`TokenScope` defaults domain between runs, so set all of them every time.
 AppKit-backed controls (segmented pickers, checkboxes, `SecureField`, `ScrollView`,
 `ProgressView`) render as placeholders — that's an `ImageRenderer` limit, not a bug.
 The **menu-bar label** isn't in the popup: verify it with `screencapture` of the top
@@ -1122,8 +1321,13 @@ targets ~0.2% average / ≲1% under write (not yet re-measured on an installed b
 ~165 MB RSS (SwiftUI/AppKit baseline), 8 threads, log capped ~1 MB + one `.1` copy.
 **CPU is the metric to guard.** Do not undo:
 - **TranscriptWatcher/CodexWatcher** stat only recently-modified ("hot") files each
-  second; a full directory walk runs every 10th tick (a full stat of ~300 files/sec was
-  ~3–20% idle CPU).
+  second (a full stat of every file per second was ~3–20% idle CPU). The Claude watcher's
+  10-tick discovery pass is incremental (`TranscriptWalk`: stat directories, list only
+  changed ones; full walk only at startup and every ~5 min). Measured on this machine
+  (2,005 files, 2,168 directories, `tools/bench-walk.swift`; load-dependent): old per-10 s walk
+  0.107–0.132 s CPU (~1.1% of a core); new 10 s pass (directory lstat + lstat of every known
+  file) 0.0048–0.0050 s (~0.05%; directories alone 0.003 s); full backstop 0.075–0.106 s every
+  5 min (~0.03%).
 - **UsageStore's clock timer runs only while calls are live** and stops itself when
   `liveCalls` empties — no idle wakeups recomputing the label.
 - **FileLog** holds one handle open and logs lifecycle only, never per-event; pollers
@@ -1261,6 +1465,11 @@ the rationale lives here.
 |---|---|
 | `TokenScopeApp.swift` | `@main` dispatch, `AppServices` wiring, `MenuBarExtra` scene, menu-bar image assembly, `--snapshot/--gauges/--menubar` |
 | `Models.swift` | `UsageOrigin`, `EventSource`, `UsageEvent`, `LiveCall`, `Totals`, `SessionAgg`, `StatsPeriod`, `DayStat`, `DayAgg` |
+| `UsageFacetLayout.swift` | pure height budget for the Usage summary facet (plot 44–85 pt, session rows) |
+| `UsageStoreInsights.swift` / `UsageBreakdown.swift` | on-demand totals/delegation/projects/active sessions/previous period/advisor; see §7.9 |
+| `Pricing.swift` | API-equivalent list prices + `Pricing.cost(of:)` (nil = unpriced); see §7.8 |
+| `ProjectResolver.swift` | cwd → git-root project name (worktrees folded, cached) |
+| `TranscriptWalk.swift` | incremental per-root transcript discovery (dir-mtime pruned) |
 | `LimitRailPresentation.swift` | pure adaptive-rail ordering, nearest selection, and limit severity thresholds |
 | `UsageStore.swift` | event window, history, backfill, shadowing, dedup, aggregates, persistence, clock |
 | `TranscriptWatcher.swift` | Claude Code transcript tail + session titles + backfill |

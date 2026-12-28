@@ -13,6 +13,9 @@ final class LimitsManager: ObservableObject {
     @Published private(set) var connected = false
     @Published private(set) var lastUpdated: Date?
     @Published var errorMessage: String?
+    /// Why the source is failing (nil = healthy). Published only on change; drives the rail's
+    /// stale wording (`LimitRailPresentation.staleCause`).
+    @Published private(set) var fault: LimitSourceFault?
     @Published var notificationsEnabled = true
 
     private var cookie = ""
@@ -40,8 +43,11 @@ final class LimitsManager: ObservableObject {
     /// Publish-on-change error plumbing: `errorMessage` is only assigned when the
     /// text differs, and logging happens on a state transition (ok→error,
     /// error→ok) or a different message — never per poll.
-    private func fail(_ message: String) {
+    private func fail(_ message: String, authentication: Bool = false) {
         let first = scheduler.failed()
+        let newFault: LimitSourceFault = authentication ? .authentication
+            : .failing(backedOff: scheduler.backoff.isBackedOff)
+        if fault != newFault { fault = newFault }
         let shown = message + (scheduler.note.map { " (\($0))" } ?? "")
         if errorMessage != shown { errorMessage = shown }
         if first || message != lastLoggedError {
@@ -50,6 +56,27 @@ final class LimitsManager: ObservableObject {
         }
     }
     private var lastLoggedError: String?
+
+    // MARK: - Pace (in memory only; appended when a poll returns, computed on demand)
+
+    private var sampleRings: [String: LimitSampleRing] = [:]
+
+    private func recordSamples(_ ws: [LimitWindow], at now: Date) {
+        for w in ws {
+            var ring = sampleRings[w.id] ?? LimitSampleRing()
+            ring.append(LimitSample(at: now, utilization: w.utilization, resetsAt: w.resetsAt))
+            sampleRings[w.id] = ring
+        }
+    }
+
+    /// Burn-rate projection for one window (`"five_hour"`, `"seven_day"`, …), nil when
+    /// there is no honest projection (see `LimitPace.project`). Not published: call it
+    /// from the view body; it is O(≤360).
+    func pace(for windowID: String) -> LimitPace? {
+        guard let ring = sampleRings[windowID] else { return nil }
+        return LimitPace.project(samples: ring.samples,
+                                 resetsAt: windows.first { $0.id == windowID }?.resetsAt)
+    }
 
     private func percent(_ id: String) -> Int? {
         windows.first(where: { $0.id == id }).map { Int($0.utilization.rounded()) }
@@ -89,6 +116,7 @@ final class LimitsManager: ObservableObject {
         UserDefaults.standard.set(trimmed, forKey: Self.cookieKey)
         connected = !trimmed.isEmpty
         errorMessage = nil
+        fault = nil
         if connected { refresh() } else { windows = [] }
     }
 
@@ -97,7 +125,9 @@ final class LimitsManager: ObservableObject {
         UserDefaults.standard.removeObject(forKey: Self.cookieKey)
         connected = false
         windows = []
+        sampleRings = [:]
         errorMessage = nil
+        fault = nil
     }
 
     func setNotifications(_ on: Bool) {
@@ -112,7 +142,7 @@ final class LimitsManager: ObservableObject {
         resolveOrgId { [weak self] orgId in
             guard let self else { return }
             guard let orgId else {
-                DispatchQueue.main.async { self.fail("Couldn't find org ID in cookie") }
+                DispatchQueue.main.async { self.fail("Couldn't find org ID in cookie", authentication: true) }
                 return
             }
             self.fetchUsage(orgId: orgId)
@@ -164,9 +194,9 @@ final class LimitsManager: ObservableObject {
                 }
                 guard let http = response as? HTTPURLResponse else { self.fail("No response"); return }
                 guard http.statusCode == 200, let data else {
-                    self.fail(http.statusCode == 401 || http.statusCode == 403
-                        ? "Cookie rejected (expired?) — re-copy it"
-                        : "HTTP \(http.statusCode)")
+                    let auth = http.statusCode == 401 || http.statusCode == 403
+                    self.fail(auth ? "Cookie rejected (expired?) — re-copy it" : "HTTP \(http.statusCode)",
+                              authentication: auth)
                     return
                 }
                 self.parse(data)
@@ -204,11 +234,12 @@ final class LimitsManager: ObservableObject {
         // Publish only on change. `lastUpdated` moves only when the payload changed,
         // on the first fetch, or on recovery after a failure — not on every
         // identical poll (nothing in the UI shows it; assigning it re-ran the scene).
+        recordSamples(ws, at: Date())   // one sample per window per successful poll; no timers
         let recovered = scheduler.succeeded()
         let changed = !LimitWindow.displayEqual(windows, ws)
         if changed { windows = ws }
         if changed || recovered || lastUpdated == nil { lastUpdated = Date() }
-        if errorMessage != nil { errorMessage = nil }
+        if errorMessage != nil || fault != nil { errorMessage = nil; fault = nil }
         lastLoggedError = nil
         if changed || recovered {
             FileLog.log("limits: " + ws.map { "\($0.id)=\(Int($0.utilization))%" }.joined(separator: " "))

@@ -114,6 +114,10 @@ enum EventReconciler {
         return true
     }
 
+    /// Lexicographic: accuracy, then terminal-ness (a finalized call outranks a
+    /// `.running` snapshot), and only then token sums. The parser marks every
+    /// no-`stop_reason` transcript line `.estimated` + `.running`, so a non-final
+    /// line can never beat a finalized one on a bigger token sum.
     private static func score(_ event: UsageEvent) -> (Int, Int, Int, Int) {
         let accuracy: Int
         switch event.tokenAccuracy {

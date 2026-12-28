@@ -27,14 +27,15 @@ swift build -c release                       # compile
 ./build-app.sh                               # build TokenScope.app (bundle + icon)
 
 # Pure regression suites (framework-free so CommandLineTools-only Macs work):
-swiftc Sources/TokenScope/Models.swift Sources/TokenScope/LimitRailPresentation.swift Sources/TokenScope/EventReconciler.swift Sources/TokenScope/PerformanceAggregator.swift Sources/TokenScope/ProcessReaper.swift Sources/TokenScope/Fmt.swift Sources/TokenScope/PollSupport.swift tools/verify-models.swift -o /tmp/tokenscope-model-checks && /tmp/tokenscope-model-checks
+swiftc Sources/TokenScope/Models.swift Sources/TokenScope/LimitRailPresentation.swift Sources/TokenScope/EventReconciler.swift Sources/TokenScope/PerformanceAggregator.swift Sources/TokenScope/ProcessReaper.swift Sources/TokenScope/Fmt.swift Sources/TokenScope/PollSupport.swift Sources/TokenScope/LimitPace.swift Sources/TokenScope/UsageFacetLayout.swift tools/verify-models.swift -o /tmp/tokenscope-model-checks && /tmp/tokenscope-model-checks   # also rail pace text, facet height budget, Fmt.usd/share
 swiftc Sources/TokenScope/Models.swift Sources/TokenScope/HTTPRequestScanner.swift Sources/TokenScope/HTTPIdentityEncodingRewriter.swift Sources/TokenScope/HTTPResponseFramer.swift Sources/TokenScope/ResponseScanner.swift tools/verify-protocols.swift -o /tmp/tokenscope-protocol-checks && /tmp/tokenscope-protocol-checks
 swiftc Sources/TokenScope/Models.swift Sources/TokenScope/LMStudioEventParser.swift tools/verify-lmstudio.swift -o /tmp/tokenscope-lmstudio-checks && /tmp/tokenscope-lmstudio-checks
-swiftc Sources/TokenScope/ClaudeProjectRoots.swift tools/verify-claude-roots.swift -o /tmp/tokenscope-roots-checks && /tmp/tokenscope-roots-checks
+swiftc Sources/TokenScope/ClaudeProjectRoots.swift Sources/TokenScope/TranscriptWalk.swift tools/verify-claude-roots.swift -o /tmp/tokenscope-roots-checks && /tmp/tokenscope-roots-checks
 swiftc Sources/TokenScope/Models.swift Sources/TokenScope/CodexHistory.swift tools/verify-codex.swift -o /tmp/tokenscope-codex-checks && /tmp/tokenscope-codex-checks
-swiftc Sources/TokenScope/Models.swift Sources/TokenScope/EventReconciler.swift Sources/TokenScope/ClaudeTranscriptParser.swift tools/verify-transcript.swift -o /tmp/tokenscope-transcript-checks && /tmp/tokenscope-transcript-checks
+swiftc Sources/TokenScope/Models.swift Sources/TokenScope/EventReconciler.swift Sources/TokenScope/ClaudeTranscriptParser.swift Sources/TokenScope/ProjectResolver.swift Sources/TokenScope/TranscriptIO.swift Sources/TokenScope/HistoryFold.swift Sources/TokenScope/CodexHistory.swift tools/verify-transcript.swift -o /tmp/tokenscope-transcript-checks && /tmp/tokenscope-transcript-checks
+swiftc Sources/TokenScope/Models.swift Sources/TokenScope/ClaudeTranscriptParser.swift Sources/TokenScope/ProjectResolver.swift Sources/TokenScope/Pricing.swift tools/verify-pricing.swift -o /tmp/tokenscope-pricing-checks && /tmp/tokenscope-pricing-checks   # list prices, TTL split, Haiku tier, unpriced cases
 swiftc Sources/TokenScope/Models.swift Sources/TokenScope/CodexHistory.swift Sources/TokenScope/HistoryFold.swift tools/verify-window.swift -o /tmp/tokenscope-window-checks && /tmp/tokenscope-window-checks
-swiftc Sources/TokenScope/{Models,Fmt,PollSupport,TranscriptIO,HistoryFold,CodexHistory,EventReconciler,UsageStore,ResponseScanner,HTTPResponseFramer,HTTPRequestScanner,HTTPIdentityEncodingRewriter,TranscriptWatcher,ClaudeProjectRoots,ClaudeTranscriptParser}.swift tools/verify-store.swift -o /tmp/tokenscope-store-checks && /tmp/tokenscope-store-checks   # real UsageStore on a scratch TOKENSCOPE_SUPPORT_DIR
+swiftc Sources/TokenScope/{Models,Fmt,PollSupport,TranscriptIO,HistoryFold,CodexHistory,EventReconciler,UsageStore,ResponseScanner,HTTPResponseFramer,HTTPRequestScanner,HTTPIdentityEncodingRewriter,TranscriptWatcher,TranscriptWalk,ClaudeProjectRoots,ClaudeTranscriptParser,ProjectResolver,Pricing,UsageBreakdown,UsageStoreInsights}.swift tools/verify-store.swift -o /tmp/tokenscope-store-checks && /tmp/tokenscope-store-checks   # real UsageStore on a scratch TOKENSCOPE_SUPPORT_DIR
 swiftc Sources/TokenScope/PollSupport.swift tools/verify-lightness.swift -o /tmp/tokenscope-lightness-checks && /tmp/tokenscope-lightness-checks   # backoff, publish-on-change, today binary search, log rotation
 # read-only corpus sanity: /tmp/tokenscope-transcript-checks --corpus ~/.claude/projects/<project-dir>
 
@@ -42,7 +43,10 @@ swiftc Sources/TokenScope/PollSupport.swift tools/verify-lightness.swift -o /tmp
 .build/release/TokenScope --snapshot /tmp/menu.png
 SNAPSHOT_PERIOD=month SNAPSHOT_HIDE_WEEKENDS=1 .build/release/TokenScope --snapshot /tmp/menu-28d.png
 # SNAPSHOT_PERIOD=today|week|month, SNAPSHOT_HIDE_WEEKENDS=0|1, SNAPSHOT_BAR_STYLE=stacked|grouped, SNAPSHOT_INCLUDE_CACHE=0|1, SNAPSHOT_CHART_MODE=bar|line
-# SNAPSHOT_TAB=usage|now|history|settings, SNAPSHOT_LIMITS=all|three|two|one|none
+# SNAPSHOT_TAB=usage|now|history|settings, SNAPSHOT_LIMITS=all|three|two|one|none|stale
+# SNAPSHOT_DETAIL=providers|sessions|projects (Usage drill-ins), SNAPSHOT_PANEL=connections|menuBar|colors|chart|notifications (Settings panels)
+# SNAPSHOT_PACE=1 (rail pace fixture), SNAPSHOT_SCROLL=<pt> (see below the fold), SNAPSHOT_TIMING=1 (view render ms)
+# Switches write the bare binary's `TokenScope` defaults and PERSIST between runs: set every switch explicitly in a render script.
 
 # Full redesign checkpoint (requires a complete Xcode toolchain):
 ./scripts/verify-redesign.sh
@@ -93,9 +97,11 @@ reason (`MenuView(snapshotInline: true)`).
   copy `shadowed`. Startup: `replayFinished` re-reconciles persisted proxy
   events; shadow decisions on journaled events are persisted (tombstone lines) so a
   restart cannot resurrect them. Totals exclude shadowed events; don't count them anywhere else.
-- **Claude transcript accuracy** (`ClaudeTranscriptParser.swift`). ~half of messages
-  (those ending in `tool_use`) never get a `stop_reason`, so every line keeps the
-  `message_start` output snapshot (1–10 tokens). One content block per line: chars are
+- **Claude transcript accuracy** (`ClaudeTranscriptParser.swift`). A message with no
+  `stop_reason` (6 of 17,105) keeps the `message_start` output snapshot (1–10 tokens) on
+  every line; for every provider such a line is `.estimated` + `.running`, and a finalized
+  line outranks it in `EventReconciler` before token sums. `thinking_tokens` →
+  `reasoningTokens` (subset of output). `projectName` comes from `ProjectResolver`. One content block per line: chars are
   accumulated per `message.id:requestId`, output = max(observed, ceil(chars/4)),
   `tokenAccuracy = .estimated`; a finalized line is `.exact` and always beats it in
   `EventReconciler`. `usage.iterations[]` entries with type ≠ "message" (advisor
@@ -125,12 +131,23 @@ reason (`MenuView(snapshotInline: true)`).
   stay scannable. Request and response transport use bounded HTTP/1.1 framing
   (Content-Length, chunked, keep-alive, close-delimited); NDJSON/SSE body records
   are parsed only after transfer framing is removed.
-- Claude Code transcript classification is `model.hasPrefix("claude")` →
+- Claude Code transcript classification is `UsageOrigin.isClaudeModelID` (`claude…`,
+  `anthropic.claude…`, `<region>.anthropic.claude…`, `anthropic/claude…`) →
   `claudeCode`, else `ollama`; Codex comes only from its explicit local watcher.
   Transcript `model == "<synthetic>"` lines are skipped.
 - **Session names** come from Claude Code's `{"type":"ai-title","aiTitle":…}`
   line (the exact `/resume` name), then older `"summary"` lines, then first user
   message. ai-title overwrites; fallback only fills gaps.
+- **UI rules.** Type scale 10/11/12/13/15 (+38 headline), nothing under 10 pt; `.tertiary`
+  only for decoration. Limit percentage TEXT uses `LimitColors.text` (darker in light mode),
+  bars/dials use `LimitColors.fill`. Stale limits (`LimitRailPresentation.staleCause`: authentication / reset passed /
+  update failed after backoff) render dimmed/gray everywhere, each with its own wording. Never put a bare `Divider()` in an overlay (draws vertical).
+  Chart switches are plain pills in Settings (no Picker/Toggle for them).
+- **One token definition.** "Tokens" = fresh input + output, plus cache when `ChartIncludeCache`
+  is on — menu bar (`menuTitle(includeCache:)`), headline, provider/model/project/session rows,
+  History models, Activity's active sessions. Never add a surface with its own rule. A total that includes estimated calls gets a `~`. Every $ is "≈ $X API-equivalent" (an
+  ESTIMATE; `ShowAPIDollars` hides all), say "· N calls unpriced", never $0 for unpriced/local.
+  The Usage summary's plot height / session rows come from `UsageFacetLayout` (fixed 304 pt facet).
 - **Notifications** must be gated on `Bundle.main.bundleIdentifier != nil` —
   `UNUserNotificationCenter.current()` raises an NSException in the bare
   `--snapshot` binary. See `Notifier.available`.
@@ -151,7 +168,8 @@ reason (`MenuView(snapshotInline: true)`).
   `--snapshot`/`--menubar` paths — guard it.
 - **Verify the menu bar with `screencapture`**, not snapshots (the bar isn't in
   the popup): `screencapture -x` full screen, then crop the top-right strip.
-  `--menubar <png>` dumps the composited label offline for a quick check.
+  `--menubar <png>` dumps the composited label offline for a quick check (both gauge
+  styles, light/dark backdrops, stale rows).
   (`screencapture` needs Screen Recording permission; in headless/sandboxed
   runs it writes nothing — fall back to `--menubar`, which uses the identical
   `MenuBarRender.image` path the live bar does.)
@@ -193,8 +211,10 @@ memory is framework baseline and not cheaply reducible without leaving SwiftUI.
 
 Idle CPU must stay near zero. Measured regressions that were fixed; don't undo:
 - **TranscriptWatcher** stats only recently-modified ("hot") files each second
-  and does a full directory walk every 10th tick — NOT a full stat of all ~300
-  files every second (that alone was ~3–20% idle CPU).
+  and runs a cheap discovery pass every 10th tick (`TranscriptWalk`: lstat each directory,
+  list only those whose mtime changed, raw-lstat every known file for cold appends;
+  unconditional full walk at startup and every 300 ticks) — NOT a full stat of every file every second (that alone was ~3–20%
+  idle CPU; the old per-10 s enumerator walk was ~0.11–0.13 s CPU over ~2,000 files; the new pass is ~0.005 s).
 - **UsageStore's clock timer runs only while calls are live** (`startTickingIfNeeded`),
   stopping itself when `liveCalls` empties — no idle wakeups recomputing the label.
 - **FileLog holds one file handle open** and does NOT log per-event (per-event at
@@ -211,8 +231,8 @@ Idle CPU must stay near zero. Measured regressions that were fixed; don't undo:
   watcher timers carry 0.3 s leeway (coalescing) — watcher logic counts ticks, never
   assumes an exact 1 s cadence.
 - **Today total is cached, not re-filtered.** `events` is sorted, so
-  `events(in:)` binary-searches the window start (`EventRange`), and `menuTitle`
-  reads a cache keyed on (calendar day) and cleared by `events.didSet` (any
+  `events(in:)` binary-searches the window start (`EventRange`), and `menuTitle(includeCache:)`
+  reads a cache (both token definitions) keyed on (calendar day) and cleared by `events.didSet` (any
   ingest/shadow/trim/fold) and a one-shot midnight timer. Never filter all events
   per scene re-run.
 - **Publish only on significant change.** Limits/status managers follow the same

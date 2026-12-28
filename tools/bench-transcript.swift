@@ -7,7 +7,7 @@ import Foundation
 /// identical output). Peak RSS comes from /usr/bin/time -l:
 ///
 ///   swiftc -O Sources/TokenScope/Models.swift Sources/TokenScope/EventReconciler.swift \
-///     Sources/TokenScope/ClaudeTranscriptParser.swift Sources/TokenScope/TranscriptIO.swift \
+///     Sources/TokenScope/ClaudeTranscriptParser.swift Sources/TokenScope/ProjectResolver.swift Sources/TokenScope/TranscriptIO.swift \
 ///     tools/bench-transcript.swift -o /tmp/tokenscope-bench
 ///   /usr/bin/time -l /tmp/tokenscope-bench ~/.claude/projects
 ///

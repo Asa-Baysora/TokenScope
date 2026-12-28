@@ -15,13 +15,18 @@ enum Snapshot {
         if let m = env["SNAPSHOT_CHART_MODE"] { UserDefaults.standard.set(m, forKey: "UsageChartMode") }
         if let c = env["SNAPSHOT_INCLUDE_CACHE"] { UserDefaults.standard.set(c == "1", forKey: "ChartIncludeCache") }
         if let t = env["SNAPSHOT_TAB"] { UserDefaults.standard.set(t, forKey: "ActiveTab") }
+        // Drill-in views / settings panels (seeded into MenuView's @State):
+        //   SNAPSHOT_PACE=1 (rail pace fixture, with SNAPSHOT_LIMITS)  SNAPSHOT_DETAIL=providers|sessions|projects  SNAPSHOT_SCROLL=<pt> (shift the inline facet up)  SNAPSHOT_PANEL=connections|menuBar|colors|chart|notifications
+        MenuView.SnapshotSeed.usageDetail = env["SNAPSHOT_DETAIL"].flatMap(MenuView.UsageDetail.init(rawValue:))
+        MenuView.SnapshotSeed.scrollOffset = CGFloat(Double(env["SNAPSHOT_SCROLL"] ?? "") ?? 0)
+        MenuView.SnapshotSeed.settingsPanel = env["SNAPSHOT_PANEL"].flatMap(MenuView.SettingsPanel.init(rawValue:))
         // Custom provider colors so snapshots can verify the palette drives the
         // heatmap/bars/marks (the bare binary otherwise renders defaults).
         if let c = env["SNAPSHOT_PROVIDER_CLAUDE"] { UserDefaults.standard.set(c, forKey: "ProviderColorClaude") }
         if let c = env["SNAPSHOT_PROVIDER_CODEX"] { UserDefaults.standard.set(c, forKey: "ProviderColorCodex") }
         if let c = env["SNAPSHOT_PROVIDER_OLLAMA"] { UserDefaults.standard.set(c, forKey: "ProviderColorOllama") }
         let dark = env["SNAPSHOT_APPEARANCE"] == "dark"
-        let limitFixture = snapshotLimits(env["SNAPSHOT_LIMITS"])
+        let limitFixture = snapshotLimits(env["SNAPSHOT_LIMITS"], pace: env["SNAPSHOT_PACE"] == "1")
 
         let services = AppServices.shared
         // Wait for the Claude transcript replay (+ backfill) to finish, bounded by
@@ -45,6 +50,7 @@ enum Snapshot {
             // image viewers. A deterministic test backdrop matches the scheme.
             .background(dark ? Color.black : Color.white)
         var flattened: CGImage?
+        let renderStart = Date()
         for _ in 0..<12 {
             let renderer = ImageRenderer(content: view)
             renderer.scale = 2
@@ -65,6 +71,9 @@ enum Snapshot {
                 break
             }
             RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+        }
+        if env["SNAPSHOT_TIMING"] == "1" {
+            print(String(format: "snapshot: view render %.0f ms", Date().timeIntervalSince(renderStart) * 1000))
         }
         guard let flattened,
               let png = NSBitmapImageRep(cgImage: flattened)
@@ -102,18 +111,26 @@ enum Snapshot {
 
     /// `all|three|two|one|none` fixtures verify that the pinned rail closes
     /// missing-window gaps instead of reserving four hard-coded columns.
-    private static func snapshotLimits(_ raw: String?) -> [LimitRailReading]? {
+    private static func snapshotLimits(_ raw: String?, pace: Bool = false) -> [LimitRailReading]? {
         guard let raw else { return nil }
         let reset = Date().addingTimeInterval(2 * 3600)
+        let weekly = Date().addingTimeInterval(3 * 86400 + 21 * 3600)
+        // SNAPSHOT_PACE=1: Claude 5h projects to bind before its reset (amber); Claude 7d projects
+        // past its reset (no line at all). Codex never has a pace.
+        let now = Date()
+        let pace5h: LimitPace? = pace
+            ? LimitPace(slopePerHour: 22, projectedFullAt: now.addingTimeInterval(50 * 60), reachesBeforeReset: true) : nil
+        let pace7d: LimitPace? = pace
+            ? LimitPace(slopePerHour: 0.6, projectedFullAt: now.addingTimeInterval(4 * 86400 + 3600), reachesBeforeReset: false) : nil
         let all = [
             LimitRailReading(id: "codex-primary", provider: .codex, period: .primary,
                              label: "Codex 5h", utilization: 78, resetsAt: reset),
             LimitRailReading(id: "codex-secondary", provider: .codex, period: .secondary,
-                             label: "Codex 7d", utilization: 45, resetsAt: reset),
+                             label: "Codex 7d", utilization: 45, resetsAt: weekly),
             LimitRailReading(id: "claude-primary", provider: .claude, period: .primary,
-                             label: "Claude 5h", utilization: 34, resetsAt: reset),
+                             label: "Claude 5h", utilization: 34, resetsAt: reset, pace: pace5h),
             LimitRailReading(id: "claude-secondary", provider: .claude, period: .secondary,
-                             label: "Claude 7d", utilization: 61, resetsAt: reset),
+                             label: "Claude 7d", utilization: 61, resetsAt: weekly, pace: pace7d),
         ]
         switch raw.lowercased() {
         case "all": return all
@@ -121,6 +138,23 @@ enum Snapshot {
         case "two": return [all[1], all[2]]
         case "one": return [all[3]]
         case "none": return []
+        case "stale":
+            // The three stale causes: Codex 5h passed its reset time (local source, nothing to reconnect),
+            // Claude 5h lost its session (authentication), Claude 7d's last updates failed (backoff).
+            var rows = all
+            rows[0] = LimitRailReading(id: "codex-primary", provider: .codex, period: .primary,
+                                       label: "Codex 5h", utilization: 78,
+                                       resetsAt: Date().addingTimeInterval(-600),
+                                       staleCause: .resetPassed,
+                                       staleNote: "The window's reset time has passed and no newer reading has arrived yet")
+            rows[2] = LimitRailReading(id: "claude-primary", provider: .claude, period: .primary,
+                                       label: "Claude 5h", utilization: 34, resetsAt: reset,
+                                       staleCause: .authentication, staleNote: "Cookie rejected (expired?) — re-copy it")
+            rows[3] = LimitRailReading(id: "claude-secondary", provider: .claude, period: .secondary,
+                                       label: "Claude 7d", utilization: 91,
+                                       resetsAt: Date().addingTimeInterval(3 * 86400 + 21 * 3600),
+                                       staleCause: .updateFailed, staleNote: "Network error: The request timed out. (retrying every 2 min)")
+            return rows
         default: return nil
         }
     }

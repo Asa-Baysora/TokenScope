@@ -1,16 +1,46 @@
 import Foundation
 
 enum Fmt {
+    /// Compact token count: at most three significant figures above 10k
+    /// ("48.5k", "503k", "10.2M", "503M", "4.15B"). A value that would round up
+    /// to 1000 of its unit is promoted to the next unit ("1.00M", never "1000k").
     static func compact(_ n: Int) -> String {
-        switch n {
-        case ..<1000:
-            return "\(n)"
-        case ..<1_000_000:
-            let v = Double(n) / 1000
-            return v < 100 ? String(format: "%.1fk", v) : String(format: "%.0fk", v)
-        default:
-            return String(format: "%.2fM", Double(n) / 1_000_000)
+        if n < 1000 { return "\(n)" }
+        let units: [(Double, String)] = [(1e3, "k"), (1e6, "M"), (1e9, "B")]
+        var i = n < 1_000_000 ? 0 : n < 1_000_000_000 ? 1 : 2
+        var v = Double(n) / units[i].0
+        if v >= 999.5, i < units.count - 1 {
+            i += 1
+            v = Double(n) / units[i].0
         }
+        let format: String
+        if i == 0 {
+            format = v < 99.95 ? "%.1f" : "%.0f"
+        } else {
+            format = v < 9.995 ? "%.2f" : v < 99.95 ? "%.1f" : "%.0f"
+        }
+        return String(format: format, v) + units[i].1
+    }
+
+    /// API-equivalent dollars: cents under $100, whole dollars above ("$12.34", "$412", "$1,234").
+    static func usd(_ v: Double) -> String {
+        if v < 0.005 { return "<$0.01" }
+        if v < 100 { return String(format: "$%.2f", v) }
+        let f = NumberFormatter()
+        f.numberStyle = .decimal
+        f.maximumFractionDigits = 0
+        f.usesGroupingSeparator = true
+        f.groupingSeparator = ","
+        f.groupingSize = 3
+        f.locale = Locale(identifier: "en_US_POSIX")
+        return "$" + (f.string(from: NSNumber(value: v.rounded())) ?? String(format: "%.0f", v))
+    }
+
+    /// Whole-number percent of a part in a whole; "<1%" for a non-zero sliver, "" for no whole.
+    static func share(_ part: Int, of whole: Int) -> String {
+        guard whole > 0, part > 0 else { return whole > 0 ? "0%" : "" }
+        let pct = Double(part) / Double(whole) * 100
+        return pct < 1 ? "<1%" : "\(Int(pct.rounded()))%"
     }
 
     static let time: DateFormatter = {
