@@ -140,12 +140,12 @@ reason (`MenuView(snapshotInline: true)`).
   message. ai-title overwrites; fallback only fills gaps.
 - **UI rules.** Type scale 10/11/12/13/15 (+38 headline), nothing under 10 pt; `.tertiary`
   only for decoration. Limit percentage TEXT uses `LimitColors.text` (darker in light mode),
-  bars/dials use `LimitColors.fill`. Stale limits (`LimitRailPresentation.isStale`) render
-  dimmed/gray everywhere. Never put a bare `Divider()` in an overlay (draws vertical).
+  bars/dials use `LimitColors.fill`. Stale limits (`LimitRailPresentation.staleCause`: authentication / reset passed /
+  update failed after backoff) render dimmed/gray everywhere, each with its own wording. Never put a bare `Divider()` in an overlay (draws vertical).
   Chart switches are plain pills in Settings (no Picker/Toggle for them).
 - **One token definition.** "Tokens" = fresh input + output, plus cache when `ChartIncludeCache`
   is on — menu bar (`menuTitle(includeCache:)`), headline, provider/model/project/session rows,
-  History models. Never add a surface with its own rule. Every $ is "≈ $X API-equivalent" (an
+  History models, Activity's active sessions. Never add a surface with its own rule. A total that includes estimated calls gets a `~`. Every $ is "≈ $X API-equivalent" (an
   ESTIMATE; `ShowAPIDollars` hides all), say "· N calls unpriced", never $0 for unpriced/local.
   The Usage summary's plot height / session rows come from `UsageFacetLayout` (fixed 304 pt facet).
 - **Notifications** must be gated on `Bundle.main.bundleIdentifier != nil` —

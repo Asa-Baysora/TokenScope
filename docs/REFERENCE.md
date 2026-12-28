@@ -159,7 +159,7 @@ Defined in `Models.swift`. All token integers; money/percent never here.
   line is `.claudeCode` iff `isClaudeModelID(model)` (case-insensitive prefix `claude`,
   or the Bedrock/gateway forms `anthropic.claude…`, `<region>.anthropic.claude…` with a
   short alphabetic region such as `us.`/`eu.`/`apac.`, and `anthropic/claude…`; never a
-  substring match), otherwise `.ollama`. This is how "Claude Code pointed at Ollama" is attributed to Ollama even
+  substring match), otherwise `.ollama`. **Known limitation:** the proxy-twin matchers require `provider == .ollama` on the transcript copy, so an Ollama-served model whose name looks like a gateway Claude id (`anthropic/claude-…`, `us.anthropic.claude-…`) is classified `.claudeCode` and no longer shadows its proxy copy (double count). Making the twin match provider-independent would let a real Claude call shadow an unrelated local call with the same output tokens within the window, so it is left as is. This is how "Claude Code pointed at Ollama" is attributed to Ollama even
   though the durable record is a Claude Code transcript. Codex and LM Studio never go
   through this path — they come only from their own watchers.
 
@@ -175,7 +175,7 @@ fields include token accuracy, operation, status, execution location, endpoint/r
 id, HTTP/finish/error category, duration breakdown, TTFT, and tokens/sec. Errors are
 sanitized categories only. The type is versioned-journal `Codable` and `Equatable`.
 Claude-transcript-only fields (decoded with `decodeIfPresent` defaults, so older journals
-load): `isSubagent` (`isSidechain` / `agentId` / a `subagents/` path component),
+load): `isSubagent` (`isSidechain` / `agentId` / a `subagents/` component in the transcript's path RELATIVE to its root, so a root that itself lives under a `subagents/` directory is not misflagged; advisor iteration events inherit the flag),
 `agentType` (`attributionAgent`, interned), `gitBranch` (interned), and
 `cacheCreation1hTokens` (a **subset** of `cacheCreationTokens`; the 5-minute share is the
 remainder). `projectName` is the git-resolved project (`ProjectResolver`: strips
@@ -258,7 +258,9 @@ how it feeds the store → privacy → limitations.** Source file named in the h
   idle-CPU discipline — see [§15](#15-footprint-and-efficiency-invariants)): an
   INCREMENTAL `TranscriptWalk` (one raw `lstat` per known directory, `readdir` only of
   directories whose mtime changed; new files/directories appear as a changed parent
-  mtime) plus a prune of cold files from the hot set; an unconditional FULL walk (every
+  mtime) plus a prune of cold files from the hot set (symlinked `.jsonl` files and symlinked directories are skipped
+  by both the walk and the startup enumerator: a link's `lstat` size is the link's, not the file's; a directory whose
+  `opendir` fails keeps its recorded state and known children and is retried on the next pass, never recorded as empty); an unconditional FULL walk (every
   directory re-listed) runs at startup and every **300th** tick (~5 min,
   `fullBackstopEveryTicks`). Every 10th-tick pass also raw-`lstat`s EVERY known transcript
   (size + mtime): an append to a COLD file (idle >3 min; appends never change the directory
@@ -816,14 +818,20 @@ Computed when called (no timers, no publishing, no caches) from the sorted `even
 cache write 5m / 1h / reasoning (subset of output) / calls / estimatedCalls / `costUSD` (priced
 calls only) / `unpricedCalls` (Claude + Codex calls `Pricing` can't price; local models are $0,
 not unpriced). API: `breakdown(in:provider:)`, `delegation(in:)` (main vs subagent, by model,
-`estimatedSubagentCostAtMainModelRates` — an ESTIMATE: subagent tokens at the main-thread
-model's rates), `projects(in:provider:)` (per resolved project with per-branch split),
-`activeSessions(since:)`, `previousPeriodRange(for:)` / `previousPeriodTotals(for:provider:)`
-(Today → same clock span yesterday; 7 days → the contiguous preceding window of equal length;
-nil when that window starts before `eventsCutoff`, so always nil for 28 days),
+`subagentCounterfactual` — an ESTIMATE: non-advisor subagent tokens at the main-thread model's
+rates vs at their own rates), `projects(in:provider:)` (per resolved project with per-branch split),
+`activeSessions(since:)` (fresh + cache + estimated-call counts), `previousPeriodRange(for:calendar:)` /
+`previousPeriodTotals(for:provider:)` / `previousPeriodTokenTotals(for:provider:)` (tokens only, no
+pricing; used by the summary comparison line) (Today → the same wall-clock span yesterday, i.e. `now`
+minus one CALENDAR day clamped to yesterday's bounds, so DST days neither overlap nor drift an hour;
+7 days → the contiguous preceding window of equal length; nil when that window starts before
+`eventsCutoff` or before ANY history watermark (Claude per root / floor, Codex) — folded events would make
+the comparison partial — so always nil for 28 days),
 `advisorTotals(in:)` (consults, usage, mean prompt size per consult), `events(from:to:)`.
 `topProject(in:includeCache:)` is a one-dictionary pass for the Usage chip (the full
-`projects(in:)` is ~8x costlier and only the Projects drill-in needs it). `ActiveSession.title`
+`projects(in:)` costs about 4.7x as much, measured, and only the Projects drill-in needs it).
+`Pricing.rates(forModel:)` / `baseModelID` are memoized by model string (pure, lock-protected, capped),
+and `projects` prices each event once for its project and branch rows. `ActiveSession.title`
 uses `sessionTitle(for:sample:)` (the sessions-list rule; its "<project> · HH:mm" fallback uses
 the first event inside the queried span). Checked in `tools/verify-store.swift` §6.
 
@@ -832,7 +840,11 @@ the first event inside the queried span). Checked in `tools/verify-store.swift` 
 sessions and History models all use it (`MenuView.tokens(_:)`); the headline names the unit
 ("tokens in/out" / "tokens incl. cache"). Dollars are always "≈ $X API-equivalent" estimates at
 public list prices as of `Pricing.asOf`; unpriced Claude/Codex calls are counted ("· N calls
-unpriced"), a slice with nothing priceable (local models) shows nothing, never $0.
+unpriced"), a slice with nothing priceable (local models) shows nothing, never $0. Every total that
+includes calls with estimated output (`UsageBreakdown.estimatedCalls` / `Totals.estimated`) is prefixed
+`~` with an explanatory `.help` (headline, provider bars and rows, model rows, project/branch rows, the
+top-project chip, main/subagent rows, History models, session and active-session rows); dollar figures
+built from those calls are floors and the ≈ $ line's `.help` says so.
 
 ---
 
@@ -898,27 +910,38 @@ stroke in the severity color. With no windows, a single 81 pt connect/awaiting r
 ("Connect claude.ai / ChatGPT to show limits ›", links to Settings → Connections)
 replaces the cells; it keeps the populated rail's height so the popup never resizes.
 
-Each cell: window label (10.5 pt), percentage, 3 pt bar, and a 10 pt `.secondary` reset
+Each cell: window label (11 pt), percentage, 3 pt bar, and a 10 pt `.secondary` reset
 line from `LimitRailPresentation.resetText` — `resets in 1h 59m` under 24 h, else
 `resets Fri 09:00` (weekday + local 24 h time). Fill colors (`LimitColors.fill`): `<60%`
 green, `60...85%` amber, `>85%` red. Percentage TEXT uses darker light-mode variants
 (`LimitColors.text`: #1E7B3C / #9A5A00 / #C42B30) because the bright fills fail contrast
 on white; dark mode keeps the bright colors.
 
-**Pace line.** Claude cells whose `LimitsManager.pace(for:)` is non-nil add a second 10 pt line
-under the reset line from `LimitRailPresentation.paceText`: `→100% ~15:40` (local time; another
-day: `→100% Fri 12:40`, no `~`, to fit ~85 pt at four cells). Amber (`LimitColors.text(.warning)`)
-only when `reachesBeforeReset == true`; informational gray when the projection lands after the
-reset; nothing when pace is nil or the cell is stale. All cells share the compact spacing (top 8,
-bottom 5) so labels stay aligned; the rail stays 81 pt. Fixture: `SNAPSHOT_PACE=1`.
+**Pace line.** Claude cells whose `LimitsManager.pace(for:)` projects 100% **before the window
+resets** (`reachesBeforeReset == true`) add a second 10 pt amber (`LimitColors.text(.warning)`) line under
+the reset line from `LimitRailPresentation.paceText`: `→100% ~15:40` (local time; another day:
+`→100% Fri 12:40`, no `~`, to fit ~85 pt at four cells; more than 6 days away: the date only, `→100% 31 Dec`,
+so a weekday is never ambiguous). When the projection lands after the reset, or the reset time is unknown,
+there is no pace line at all (a moment that can never happen is not shown). Nothing when pace is nil or the
+cell is stale. All cells share the compact spacing (top 8, bottom 5) so labels stay aligned; the rail stays
+81 pt. Fixture: `SNAPSHOT_PACE=1`.
 
-**Stale readings.** `LimitRailReading.stale` is set when the source has an error
-(`errorMessage` on the claude.ai / ChatGPT cookie managers) or `resetsAt` is in the past
-(`LimitRailPresentation.isStale`, pure, `now` injected). The managers keep the last
-`windows` on a 401/403, so without this the rail would show an old percentage in full
-color. A stale cell renders at 45% opacity, percentage `.secondary`, line
-`stale · reconnect`, is never "nearest", and tapping it opens Settings → Connections.
-Staleness is evaluated whenever the view re-renders; there is no extra timer.
+**Stale readings.** `LimitRailReading.staleCause` (`stale` = non-nil) comes from
+`LimitRailPresentation.staleCause(resetsAt:fault:now:)` (pure, `now` injected), where `fault` is the
+source's `LimitSourceFault` published by the claude.ai / ChatGPT cookie managers (`fault`, next to
+`errorMessage`; nil for the local Codex source). The managers keep the last `windows` on failure, so without
+this the rail would show an old percentage in full color. Causes, in priority order:
+1. `authentication` (401/403, missing org id, signed out): line `stale · reconnect`, tapping opens
+   Settings → Connections.
+2. `resetPassed` (`resetsAt` in the past with no newer reading): line `reset passed · awaiting update`
+   (wraps to two lines), no reconnect prompt, tapping does nothing special (a local Codex source has nothing
+   to reconnect; the next observation replaces the reading).
+3. `updateFailed` (network / HTTP 5xx / parse failures): shown only once the manager is in its
+   failure-backoff state (3 consecutive failures, `PollBackoff.isBackedOff`), line `last update failed`,
+   tapping opens Settings → Connections. A single failed poll after wake does not gray the rail.
+A stale cell renders at 45% opacity, percentage `.secondary`, is never "nearest", and the menu-bar
+gauges use the same rule (`isStale`). Staleness is evaluated whenever the view re-renders; there is no
+extra timer. Fixture: `SNAPSHOT_LIMITS=stale` shows all three causes.
 
 ### 9.2 The tab bar
 A **custom button row** (`HStack` of `Button`s), deliberately **not** a segmented
@@ -944,13 +967,17 @@ use a 150 ms ease-in-out animation and become immediate with Reduce Motion.
 - **Now**: in-flight calls first (Ollama proxy only, with spinner; provider/model/operation +
   `↑ input ↓ ~estimated-output`), then **Active in the last 15 min** from
   `activeSessions(since:)` (up to 4 rows, `+ N more`): green dot under 2 min since the last call,
-  provider mark, session title (sessions-list fallback rule), project · relative time, and fresh
-  in+out tokens · calls in that span. "Idle" only when both are empty. Loaded Ollama/LM Studio
+  provider mark, session title (sessions-list fallback rule), project · relative time, and tokens ·
+  calls in that span under the one token definition (cache counted when `ChartIncludeCache` is on, same as
+  the Sessions drill-in; `ActiveSession` accumulates fresh and cache separately; `~` when any call's output
+  is estimated). "Idle" only when both are empty. Loaded Ollama/LM Studio
   models follow.
 - **Latest calls**: up to **8** rows from the most recent **non-shadowed** events (not
   period-scoped), found by walking `events` backwards (stops once 8 groups are complete).
-  Consecutive calls with the same provider, model, session and outcome collapse into one row
-  (`× N`, summed tokens). Second line: operation · session title (project when no session).
+  Consecutive calls with the same provider, model, session and failed/not-failed outcome collapse into
+  one row (`× N`, summed tokens; running / unfinalized / succeeded do not split a group). A transcript event
+  still `.running` after 5 minutes (`UsageEvent.unfinalizedAfter`; the message never received a
+  `stop_reason`) is shown as `unfinalized` (tooltip: output is an estimate), not as running. Second line: operation · session title (project when no session).
   Detail `↑in ↓out` (cache in `.help`), failed state/HTTP code, accuracy marker, and a single
   call's duration/throughput.
 
@@ -959,8 +986,8 @@ use a 150 ms ease-in-out animation and become immediate with Reduce Motion.
 - Large monospaced headline under the one token definition, with its unit beside it ("tokens
   incl. cache" / "tokens in/out"). Under it one 11 pt `.secondary` line: `≈ $X API-equivalent`
   (+ `· N calls unpriced`; `.help` explains list prices as of `Pricing.asOf`, subscription not
-  billed this way) and `▲/▼ N% vs previous 7 days` / `vs same time yesterday` (only when
-  `previousPeriodTotals` is non-nil and non-empty; never for 28 days). They share one line when
+  billed this way; when the slice has estimated-output calls the `.help` also says the figure is a floor) and `▲/▼ N% vs previous 7 days` / `vs same time yesterday` (only when
+  `previousPeriodTokenTotals` (tokens only, no pricing) is non-nil and non-empty; never for 28 days). They share one line when
   short (`UsageFacetLayout.moneyLines`), else stack. Hidden by Settings → "Show API-equivalent $".
 - Compact provider bars lead to a provider/model detail facet. The set is
   **data-driven**: every origin enabled in Settings that has usage in the period, so
@@ -973,7 +1000,7 @@ use a 150 ms ease-in-out animation and become immediate with Reduce Motion.
   and per-**day** otherwise; `· incl. cache` in the facet header when `ChartIncludeCache`
   is on. The Bars/Line, Stacked/Grouped and Hide-weekends switches live in **Settings →
   Usage chart** (plain pills; Stacked/Grouped only when ≥ 2 providers have data in the
-  period). The plot is ~85 pt tall with one provider, shrinking to a 49 pt floor as
+  period). The plot is ~85 pt tall with one provider, shrinking to a 44 pt floor (`UsageFacetLayout.minPlot`) as
   provider bars take facet height (the chip row must never clip). The slot row shows
   edge labels plus `peak <value> · <date>` (10 pt `.secondary`); the current, partial
   hour/day bar is drawn at 50% opacity; the bar plot carries a spoken summary label.
@@ -1001,10 +1028,14 @@ use a 150 ms ease-in-out animation and become immediate with Reduce Motion.
   definition: total, share of period, calls, ≈ $, and its git branches nested (top 3 by tokens,
   the rest as `+ N more branches`); top 8 projects.
 - **Providers drill-in, Claude:** `Main thread` / `Subagents` rows (tokens, share, calls, ≈ $),
-  an `Advisor` row (consults · ≈ $ · average context · "uncached"; its tokens are inside Main),
-  and, when subagents exist, one counterfactual line "Subagent tokens at <mainModel> rates: ≈ $Y
-  (estimate) vs ≈ $X actual" (same tokens, not a savings claim; omitted when the main model or any
-  subagent call is unpriced). Model rows: name, tokens, share of provider, then `↑ ↓ · calls ·
+  an `Advisor` row (consults · ≈ $ · average context · "uncached"). Advisor iteration events inherit the
+  calling message's `isSubagent`, so a consult's tokens are counted in whichever thread made it (real
+  data: 115 of 205 consults came from subagents); the tooltips give the main / subagent consult counts
+  (`AdvisorSummary.inMainThread` / `inSubagents`). When subagents exist, one counterfactual line
+  "Subagent tokens at <mainModel> rates: ≈ $Y vs ≈ $X at their own rates (estimates)" — the same
+  tokens priced at list rates twice (main model's vs the models that actually ran them); nothing here is
+  a bill and it is not a savings claim. Advisor consults are excluded from BOTH sides; the line is omitted
+  when the main model or any compared subagent call is unpriced (`DelegationSummary.subagentCounterfactual`). Model rows: name, tokens, share of provider, then `↑ ↓ · calls ·
   N% thinking · ≈ $`; ranked by the headline definition.
 - **Session drill-in**: an origin filter pill row (All / Claude / Codex / Ollama / LM Studio,
   `SessionOriginFilter`), then up to **6** sessions (`+ N more`), **ranked by the tokens
@@ -1067,7 +1098,7 @@ coverage without changing production data sources. It waits (up to 30 s) for
 `store.replayComplete` (set by `replayFinished`), then settles 1.5 s for Codex/pollers,
 instead of a fixed 8 s sleep that under-waited on a first-run backfill. Env var semantics
 are unchanged. Further switches: `SNAPSHOT_DETAIL=providers|sessions|projects`,
-`SNAPSHOT_PACE=1` (Claude rail cells get a pace fixture: 5h amber, 7d informational),
+`SNAPSHOT_PACE=1` (Claude rail cells get a pace fixture: 5h projects before its reset and shows the amber line; 7d projects after its reset and shows none), `SNAPSHOT_LIMITS=stale` (the three stale causes),
 `SNAPSHOT_SCROLL=<pt>` (shift the clipped facet up to inspect below the fold),
 `SNAPSHOT_TIMING=1` (prints the ImageRenderer view-render time). Usage-tab totals carry a leading `~` (+ tooltip) when any contributing
 call's output is estimated (`Totals.estimated`).
@@ -1251,11 +1282,11 @@ the release build and snapshot matrix remain intentionally skipped.
 .build/release/TokenScope --snapshot /tmp/menu.png
 SNAPSHOT_PERIOD=month SNAPSHOT_HIDE_WEEKENDS=1 .build/release/TokenScope --snapshot /tmp/menu-28d.png
 ```
-`--snapshot` boots the real services, waits **8 s** for replay, and renders the active
+`--snapshot` boots the real services, waits (up to 30 s) for `store.replayComplete`, then settles 1.5 s, and renders the active
 tab inline at 2× via `ImageRenderer`. Env overrides (pre-seed the matching prefs):
 `SNAPSHOT_PERIOD`, `SNAPSHOT_HIDE_WEEKENDS`, `SNAPSHOT_BAR_STYLE`, `SNAPSHOT_INCLUDE_CACHE`,
 `SNAPSHOT_TAB`, `SNAPSHOT_PROVIDER_{CLAUDE,CODEX,OLLAMA}`, `SNAPSHOT_APPEARANCE`, plus
-`SNAPSHOT_DETAIL=providers|sessions` and `SNAPSHOT_PANEL=<settings panel id>` (seeded into
+`SNAPSHOT_DETAIL=providers|sessions|projects` and `SNAPSHOT_PANEL=<settings panel id>` (seeded into
 `MenuView.SnapshotSeed`, never read in the real app). Switches persist in the bare binary's
 `TokenScope` defaults domain between runs, so set all of them every time.
 AppKit-backed controls (segmented pickers, checkboxes, `SecureField`, `ScrollView`,

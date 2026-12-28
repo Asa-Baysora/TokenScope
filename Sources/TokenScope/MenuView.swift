@@ -676,7 +676,7 @@ struct MenuView: View {
             }
 
             HStack(spacing: 7) {
-                usageChip(title: "fresh in/out", value: Fmt.compact(fresh)).fixedSize()
+                usageChip(title: "fresh in/out", value: est(totals.estimated) + Fmt.compact(fresh)).fixedSize()
                 usageChip(title: "cache read", value: Fmt.compact(totals.cacheRead)).fixedSize()
                 usageChip(title: "cache write", value: Fmt.compact(totals.cacheCreate)).fixedSize()
                 if !isHidden(.sessions) {
