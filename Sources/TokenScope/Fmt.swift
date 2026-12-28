@@ -29,6 +29,9 @@ enum Fmt {
         let f = NumberFormatter()
         f.numberStyle = .decimal
         f.maximumFractionDigits = 0
+        f.usesGroupingSeparator = true
+        f.groupingSeparator = ","
+        f.groupingSize = 3
         f.locale = Locale(identifier: "en_US_POSIX")
         return "$" + (f.string(from: NSNumber(value: v.rounded())) ?? String(format: "%.0f", v))
     }

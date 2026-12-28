@@ -116,6 +116,7 @@ struct MenuView: View {
     enum UsageDetail: String {
         case providers
         case sessions
+        case projects
     }
 
     /// Starting `usageDetail`/`settingsPanel` for headless snapshots. Only
@@ -516,16 +517,26 @@ struct MenuView: View {
     private var usageSummaryFacet: some View {
         let totals = store.totals(for: nil, in: period)
         let fresh = totals.input + totals.output
-        let cached = totals.cacheRead + totals.cacheCreate
         let headline = tokens(totals)
+        // One scan for dollars/unpriced; the previous window is nil for 28 days (and whenever
+        // it is not fully inside the live window), in which case no comparison is shown.
+        let slice = store.breakdown(in: period)
+        let previous = store.previousPeriodTotals(for: period)
+        let moneyText = moneyLine(slice)
+        let compareText = comparisonLine(headline, previous: previous)
         // Every origin the user hasn't switched off that actually has usage in
-        // this period. Previously this was hardcoded to Claude Code + Codex, so
-        // Ollama and LM Studio tokens counted toward `headline` but had no bar —
-        // the split never reconciled with the total above it.
+        // this period (so the split reconciles with the headline above it).
         let split = frontPageSplit
         let splitMax = max(split.map(\.value).max() ?? 1, 1)
         let spark = usageSparkValues
         let peak = spark.enumerated().max { $0.element < $1.element }
+        let topProject = store.projects(in: period).first { $0.project != UsageStore.noProjectLabel }
+        let sessionList = isHidden(.sessions) ? [] : store.sessions(in: period, includeCache: chartIncludeCache)
+        let lines = UsageFacetLayout.moneyLines(dollarChars: moneyText?.count ?? 0,
+                                                compareChars: compareText?.count ?? 0)
+        let plan = UsageFacetLayout.plan(providerCount: isHidden(.providers) ? 0 : split.count,
+                                         moneyLines: lines, sessionsAvailable: sessionList.count,
+                                         showSessions: !isHidden(.sessions))
         return VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .center) {
                 periodSelector
@@ -549,7 +560,23 @@ struct MenuView: View {
                           ? "Fresh input + output + cache reads and writes. The same definition is used by the menu bar, provider bars, models and projects. Change it in Settings → Usage chart."
                           : "Fresh input + output only (cache excluded). The same definition is used by the menu bar, provider bars, models and projects. Change it in Settings → Usage chart.")
             }
-            .padding(.bottom, 11)
+            .padding(.bottom, lines == 0 ? 11 : 2)
+
+            if lines == 1 {
+                HStack(spacing: 6) {
+                    if let moneyText { moneyView(moneyText) }
+                    if moneyText != nil, compareText != nil { Spacer(minLength: 6) }
+                    if let compareText { compareView(compareText) }
+                    Spacer(minLength: 0)
+                }
+                .padding(.bottom, 8)
+            } else if lines == 2 {
+                VStack(alignment: .leading, spacing: 2) {
+                    if let moneyText { moneyView(moneyText) }
+                    if let compareText { compareView(compareText) }
+                }
+                .padding(.bottom, 8)
+            }
 
             if !isHidden(.providers), !split.isEmpty {
                 if split.count == 1, let only = split.first {
@@ -577,12 +604,10 @@ struct MenuView: View {
             }
 
             if !isHidden(.chart) {
-                // Plot height: ~85 pt with a one-line legend; shrinks (min 49) as
-                // provider bars claim facet height, so the chip row never clips.
-                let plotH = min(85, max(49, 85 - 29 * CGFloat(max(split.count - 1, 0))))
+                let plotH = plan.plotHeight
                 if chartModeRaw == "bar" {
                     let bars = chartBars
-                    usageBarPlot(bars, height: plotH)
+                    usageBarPlot(bars, height: plotH, average: barAverage(bars))
                         .frame(height: plotH)
                         .accessibilityElement(children: .ignore)
                         .accessibilityLabel(chartSummary(bars))
@@ -617,24 +642,121 @@ struct MenuView: View {
             }
 
             HStack(spacing: 7) {
-                usageChip(title: "fresh in/out", value: Fmt.compact(fresh))
-                usageChip(title: "cache", value: Fmt.compact(cached))
+                usageChip(title: "fresh in/out", value: Fmt.compact(fresh)).fixedSize()
+                usageChip(title: "cache read", value: Fmt.compact(totals.cacheRead)).fixedSize()
+                usageChip(title: "cache write", value: Fmt.compact(totals.cacheCreate)).fixedSize()
                 if !isHidden(.sessions) {
-                    Button { animateFacetChange { usageDetail = .sessions } } label: {
+                    Button { animateFacetChange { usageDetail = .projects } } label: {
                         VStack(alignment: .leading, spacing: 1) {
                             Text("top project").font(.system(size: 10)).foregroundStyle(.secondary)
-                            Text(store.projects(in: period).first?.project ?? "No project yet")
-                                .font(.system(size: 12, weight: .medium))
-                                .lineLimit(1).truncationMode(.middle)
+                            HStack(alignment: .firstTextBaseline, spacing: 5) {
+                                Text(topProject?.project ?? "No project yet")
+                                    .font(.system(size: 12, weight: .medium))
+                                    .lineLimit(1).truncationMode(.tail)
+                                if let topProject {
+                                    Text(Fmt.compact(tokens(topProject.usage)))
+                                        .font(.system(size: 11, design: .monospaced))
+                                        .foregroundStyle(.secondary).fixedSize()
+                                }
+                            }
                         }
                         .padding(.horizontal, 10).padding(.vertical, 7)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background(RoundedRectangle(cornerRadius: 9).fill(Color.primary.opacity(0.035)))
                     }
                     .buttonStyle(.plain)
+                    .help("Projects ranked by tokens, with git branches")
+                    .accessibilityLabel("Top project \(topProject?.project ?? "none"). Show projects.")
                 }
             }
+
+            if plan.sessionRows > 0 || plan.showSessionsLink {
+                VStack(alignment: .leading, spacing: 3) {
+                    ForEach(Array(sessionList.prefix(plan.sessionRows))) { s in
+                        topSessionRow(s)
+                    }
+                    if plan.showSessionsLink {
+                        Button { animateFacetChange { usageDetail = .sessions } } label: {
+                            HStack(spacing: 3) {
+                                Text("All sessions")
+                                Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold))
+                            }
+                            .font(.system(size: 11))
+                            .foregroundStyle(Color.accentColor)
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.top, plan.sessionRows > 0 ? 1 : 0)
+                    }
+                }
+                .padding(.top, 6)
+            }
         }
+    }
+
+    private func topSessionRow(_ s: SessionAgg) -> some View {
+        let unmetered = s.totals.unmetered == s.totals.calls
+        return HStack(spacing: 7) {
+            Circle().fill(s.isActive ? Color.green : Color.gray.opacity(0.35)).frame(width: 6, height: 6)
+            Text(s.title).font(.system(size: 12)).lineLimit(1).truncationMode(.tail)
+            Spacer(minLength: 4)
+            Text(unmetered ? "—" : Fmt.compact(sessionTokens(s)))
+                .font(.system(size: 12, weight: .semibold, design: .monospaced)).fixedSize()
+        }
+        .frame(height: 17)
+        .help(sessionDetail(s))
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(sessionAccessibility(s, unmetered: unmetered))
+    }
+
+    // MARK: Usage summary text helpers
+
+    /// "≈ $412 API-equivalent" (+ "· N calls unpriced"); nil when dollars are off or there is
+    /// nothing to say. Never "$0": a slice with no priced calls shows only the unpriced count.
+    private func moneyLine(_ b: UsageBreakdown) -> String? {
+        guard showDollars else { return nil }
+        let unpriced = b.unpricedCalls > 0
+            ? "\(b.unpricedCalls) call\(b.unpricedCalls == 1 ? "" : "s") unpriced" : nil
+        if b.costUSD > 0 {
+            return "≈ \(Fmt.usd(b.costUSD)) API-equivalent" + (unpriced.map { " · " + $0 } ?? "")
+        }
+        return unpriced
+    }
+
+    /// "▲ 23% vs previous 7 days" / "▼ 8% vs same time yesterday"; nil when there is no previous
+    /// window, it is empty, or the change rounds to nothing. Same token definition as the headline.
+    private func comparisonLine(_ current: Int, previous: UsageBreakdown?) -> String? {
+        guard let previous else { return nil }
+        let prev = tokens(previous)
+        guard prev > 0 else { return nil }
+        let pct = (Double(current) - Double(prev)) / Double(prev) * 100
+        let arrow = pct >= 0 ? "▲" : "▼"
+        let label = period == .today ? "same time yesterday" : "previous \(period.days) days"
+        return "\(arrow) \(Int(abs(pct).rounded()))% vs \(label)"
+    }
+
+    private func moneyView(_ text: String) -> some View {
+        Text(text).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
+            .help("API-equivalent: what these tokens would cost at public API list prices (as of \(Pricing.asOf)). It is an estimate; you pay a subscription, not this amount. Calls on models without a list price are left out and counted as unpriced.")
+    }
+
+    private func compareView(_ text: String) -> some View {
+        Text(text).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
+            .help(period == .today
+                  ? "Tokens so far today vs the same clock span yesterday, same token definition as the headline."
+                  : "Tokens in this window vs the equally long window right before it, same token definition as the headline.")
+    }
+
+    /// Mean tokens per displayed day for completed days (today's partial bar excluded unless it is
+    /// the only one); nil for Today and for the grouped style, where bars are per-provider.
+    private func barAverage(_ bars: [DayStat]) -> Int? {
+        guard period != .today, barStyleRaw != "grouped" else { return nil }
+        let now = Date()
+        let past = bars.filter { $0.day <= now }
+        let complete = past.filter { !isCurrentSlot($0, now: now) }
+        let basis = complete.isEmpty ? past : complete
+        guard !basis.isEmpty else { return nil }
+        let avg = basis.reduce(0) { $0 + $1.total } / basis.count
+        return avg > 0 ? avg : nil
     }
 
     private var periodSelector: some View {
@@ -770,8 +892,22 @@ struct MenuView: View {
 
     private func usageDetailFacet(_ detail: UsageDetail) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            facetBackButton(title: detail == .providers ? "Providers & models" : "Sessions & activity") {
-                animateFacetChange { usageDetail = nil }
+            HStack {
+                facetBackButton(title: usageDetailTitle(detail)) {
+                    animateFacetChange { usageDetail = nil }
+                }
+                Spacer()
+                if detail == .projects || detail == .sessions {
+                    Button { animateFacetChange { usageDetail = detail == .projects ? .sessions : .projects } } label: {
+                        HStack(spacing: 3) {
+                            Text(detail == .projects ? "Sessions" : "Projects")
+                            Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold))
+                        }
+                        .font(.system(size: 11))
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(Color.accentColor)
+                }
             }
             periodSelector
             if detail == .providers {
@@ -780,10 +916,81 @@ struct MenuView: View {
                     ForEach(present, id: \.rawValue) { providerBlock($0) }
                     if present.isEmpty { emptyNote("No usage in this period") }
                 }
+            } else if detail == .projects {
+                projectsContent
             } else {
                 sessionsContent
             }
         }
+    }
+
+    private func usageDetailTitle(_ d: UsageDetail) -> String {
+        switch d {
+        case .providers: return "Providers & models"
+        case .sessions: return "Sessions & activity"
+        case .projects: return "Projects & branches"
+        }
+    }
+
+    /// Projects ranked by the headline token definition: total, share of the period, ≈ $, and
+    /// the git branches beneath (top 3, the rest collapsed into one line).
+    @ViewBuilder private var projectsContent: some View {
+        let all = store.projects(in: period).sorted {
+            let (l, r) = (tokens($0.usage), tokens($1.usage))
+            return l == r ? $0.project < $1.project : l > r
+        }
+        let periodTotal = all.reduce(0) { $0 + tokens($1.usage) }
+        let shown = Array(all.prefix(8))
+        VStack(alignment: .leading, spacing: 8) {
+            if all.isEmpty { emptyNote("No projects in this period") }
+            ForEach(shown, id: \.project) { p in
+                let branches = p.branches.sorted {
+                    let (l, r) = (tokens($0.usage), tokens($1.usage))
+                    return l == r ? $0.branch < $1.branch : l > r
+                }
+                VStack(alignment: .leading, spacing: 1) {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text(p.project).font(.system(size: 13)).lineLimit(1).truncationMode(.tail)
+                        Spacer(minLength: 4)
+                        Text(Fmt.compact(tokens(p.usage)))
+                            .font(.system(size: 12, weight: .semibold, design: .monospaced)).fixedSize()
+                    }
+                    Text(projectDetail(p.usage, of: periodTotal))
+                        .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
+                    ForEach(branches.prefix(3), id: \.branch) { b in
+                        HStack(spacing: 6) {
+                            Image(systemName: "arrow.triangle.branch").font(.system(size: 10))
+                                .foregroundStyle(.secondary)
+                            Text(b.branch).font(.system(size: 11)).foregroundStyle(.secondary)
+                                .lineLimit(1).truncationMode(.tail)
+                            Spacer(minLength: 4)
+                            Text(Fmt.compact(tokens(b.usage)))
+                                .font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary).fixedSize()
+                            Text(Fmt.share(tokens(b.usage), of: tokens(p.usage)))
+                                .font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary)
+                                .frame(width: 34, alignment: .trailing)
+                        }
+                        .padding(.leading, 10).padding(.top, 2)
+                    }
+                    if branches.count > 3 {
+                        let rest = branches.dropFirst(3)
+                        Text("+ \(rest.count) more branch\(rest.count == 1 ? "" : "es") · \(Fmt.compact(rest.reduce(0) { $0 + tokens($1.usage) }))")
+                            .font(.system(size: 11)).foregroundStyle(.secondary).padding(.leading, 10).padding(.top, 2)
+                    }
+                }
+                .accessibilityElement(children: .combine)
+            }
+            if all.count > shown.count {
+                Text("+ \(all.count - shown.count) more projects")
+                    .font(.system(size: 11)).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func projectDetail(_ u: UsageBreakdown, of periodTotal: Int) -> String {
+        var parts = [Fmt.share(tokens(u), of: periodTotal) + " of period", calls(u.calls)]
+        if let d = dollarText(u) { parts.append(d) }
+        return parts.joined(separator: " · ")
     }
 
     private var activityFacet: some View {
@@ -1419,7 +1626,7 @@ struct MenuView: View {
     /// The bar plot itself — stacked or grouped per-provider segments with the
     /// overlaid trendline and per-slot hover breakdown. One implementation for
     /// the Usage facet's bar mode and the legacy usage tab.
-    private func usageBarPlot(_ bars: [DayStat], height: CGFloat) -> some View {
+    private func usageBarPlot(_ bars: [DayStat], height: CGFloat, average: Int? = nil) -> some View {
         let grouped = barStyleRaw == "grouped"
         let maxV = grouped
             ? max(bars.map { max(max($0.claude, $0.codex), max($0.ollama, $0.lmStudio)) }.max() ?? 0, 1)
@@ -1427,7 +1634,6 @@ struct MenuView: View {
         let maxTotal = max(bars.map(\.total).max() ?? 0, 1)
         let spacing: CGFloat = period == .week ? 4 : 2
         let now = Date()
-        let pastTotals = bars.filter { $0.day <= now }.map(\.total)
         return ZStack(alignment: .bottom) {
             HStack(alignment: .bottom, spacing: spacing) {
                 ForEach(bars) { d in
@@ -1446,9 +1652,12 @@ struct MenuView: View {
                     .help(chartHelp(d))
                 }
             }
-            Trendline(totals: pastTotals, slots: bars.count, maxV: maxTotal, spacing: spacing)
-                .frame(height: height)
-                .allowsHitTesting(false)
+            if let average {
+                AverageLine(average: average, maxV: maxTotal, label: "avg \(Fmt.compact(average))/day")
+                    .frame(height: height)
+                    .allowsHitTesting(false)
+                    .help("Average tokens per day over the completed days shown (same token definition as the headline).")
+            }
         }
     }
 
@@ -2289,6 +2498,12 @@ struct MenuView: View {
             Text("One definition everywhere (menu bar, headline, providers, models, projects, sessions). Cache reads/writes are context the model actually processed each call and usually dwarf fresh input. Off = fresh input + output only.")
                 .font(.system(size: 10)).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
+            Toggle("Show API-equivalent $", isOn: $showDollars)
+                .font(.system(size: 12))
+                .toggleStyle(.checkbox).controlSize(.small)
+            Text("Estimates at public API list prices (as of \(Pricing.asOf)) — you pay a subscription, not this. Off hides every dollar figure.")
+                .font(.system(size: 10)).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
             // Plain pills (not Picker/Toggle): AppKit mini controls misreport width
             // in the popup and render as placeholders in snapshots.
             HStack(spacing: 6) {
@@ -2538,51 +2753,33 @@ struct MenuView: View {
 
 }
 
-/// Dashed trend curve over the chart's daily/hourly totals, fitted with
-/// Gaussian kernel regression (Nadaraya–Watson): the curve at x is the average
-/// of all observed totals weighted by exp(-((x-xi)/h)²/2). `slots` is the number
-/// of displayed bars (including empty future ones) so x-positions line up with
-/// bar centers; the fit itself uses only the past bars in `totals`.
-private struct Trendline: View {
-    let totals: [Int]
-    let slots: Int
+/// Dashed horizontal line at the average daily total, labelled at its right end. The plot is
+/// scaled to the busiest day (`maxV`), so the line sits where an average bar would top out.
+private struct AverageLine: View {
+    let average: Int
     let maxV: Int
-    let spacing: CGFloat
+    let label: String
 
     var body: some View {
         GeometryReader { geo in
-            if totals.count >= 3, slots > 0 {
-                let n = totals.count
-                let ys = totals.map(Double.init)
-                let bandwidth = max(1.25, Double(n) / 6.0)
-                let maxV = self.maxV
-                let smoothed: (Double) -> Double = { x in
-                    var num = 0.0
-                    var den = 0.0
-                    for i in 0..<n {
-                        let u = (x - Double(i)) / bandwidth
-                        let w = exp(-0.5 * u * u)
-                        num += w * ys[i]
-                        den += w
-                    }
-                    return den > 0 ? num / den : 0
-                }
-                let slotW = (geo.size.width - spacing * CGFloat(slots - 1)) / CGFloat(slots)
-                let point: (Double) -> CGPoint = { x in
-                    let px = CGFloat(x) * (slotW + self.spacing) + slotW / 2
-                    let v = max(0, min(Double(maxV), smoothed(x)))
-                    let py = geo.size.height - CGFloat(v / Double(maxV)) * geo.size.height
-                    return CGPoint(x: px, y: py)
-                }
-                let samples = 64
+            let y = geo.size.height - CGFloat(min(Double(average) / Double(max(maxV, 1)), 1)) * geo.size.height
+            ZStack(alignment: .topLeading) {
                 Path { p in
-                    p.move(to: point(0))
-                    for s in 1...samples {
-                        p.addLine(to: point(Double(s) / Double(samples) * Double(n - 1)))
-                    }
+                    p.move(to: CGPoint(x: 0, y: y))
+                    p.addLine(to: CGPoint(x: geo.size.width, y: y))
                 }
-                .stroke(Color.primary.opacity(0.5), style: StrokeStyle(lineWidth: 1.5, lineCap: .round, dash: [4, 3]))
+                .stroke(Color.primary.opacity(0.55), style: StrokeStyle(lineWidth: 1.2, lineCap: .round, dash: [4, 3]))
+                Text(label)
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 3)
+                    .background(RoundedRectangle(cornerRadius: 3).fill(Color(nsColor: .windowBackgroundColor).opacity(0.85)))
+                    .fixedSize()
+                    .position(x: geo.size.width - 4, y: max(y - 8, 6))
+                    .offset(x: -labelHalfWidth)
             }
         }
     }
+
+    private var labelHalfWidth: CGFloat { CGFloat(label.count) * 3 + 3 }
 }
