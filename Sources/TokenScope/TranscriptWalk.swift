@@ -14,7 +14,7 @@ import Darwin
 /// a different mtime and is re-listed next pass. Selection rules are identical to
 /// `ClaudeProjectRoots.enumerateTranscripts` (hidden files skipped; hidden directories
 /// only when allowed for the kind; `node_modules` pruned; `audit.jsonl` ignored;
-/// symlinks are never followed) — `tools/verify-claude-roots.swift` checks parity.
+/// symlinks are never followed and symlinked files are skipped) — `tools/verify-claude-roots.swift` checks parity.
 struct TranscriptWalk {
     struct Result {
         /// Transcripts seen for the first time in this pass.
@@ -35,6 +35,8 @@ struct TranscriptWalk {
     private let allowedHidden: Set<String>
     private var dirs: [String: DirState] = [:]
     private var known = Set<String>()
+    /// Test seam: directory listing. nil result = the directory could not be opened.
+    private let lister: (String) -> [(String, Bool)]?
 
     /// Every transcript currently known for this root.
     var knownFiles: Set<String> { known }
@@ -47,7 +49,9 @@ struct TranscriptWalk {
                 Date(timeIntervalSince1970: Double(st.st_mtimespec.tv_sec) + Double(st.st_mtimespec.tv_nsec) / 1e9))
     }
 
-    init(root: URL, kind: ClaudeProjectRoots.Kind) {
+    init(root: URL, kind: ClaudeProjectRoots.Kind,
+         lister: @escaping (String) -> [(String, Bool)]? = TranscriptWalk.list) {
+        self.lister = lister
         self.root = root.path
         self.allowedHidden = ClaudeProjectRoots.descendableHiddenDirectories(for: kind)
     }
@@ -75,10 +79,16 @@ struct TranscriptWalk {
         r.dirsStatted += 1
         seen.insert(path)
         if full || dirs[path]?.mtime != m {
+            // A failed opendir (EMFILE, EACCES, transient) must not record this mtime or drop the
+            // known children: leave the state alone so the next pass retries the listing.
+            guard let entries = lister(path) else {
+                for sub in dirs[path]?.subdirs ?? [] { visit(sub, full: full, &r, &seen) }
+                return
+            }
             r.dirsListed += 1
             var files: [String] = []
             var subdirs: [String] = []
-            for (name, isDir) in Self.list(path) {
+            for (name, isDir) in entries {
                 if name == "node_modules" { continue }
                 if name.hasPrefix(".") {
                     if isDir && allowedHidden.contains(name) { subdirs.append(path + "/" + name) }
@@ -104,9 +114,11 @@ struct TranscriptWalk {
         return Double(st.st_mtimespec.tv_sec) + Double(st.st_mtimespec.tv_nsec) / 1e9
     }
 
-    /// (name, isDirectory) for each entry; symlinks count as non-directories.
-    private static func list(_ path: String) -> [(String, Bool)] {
-        guard let d = opendir(path) else { return [] }
+    /// (name, isDirectory) for each entry; symlinks are skipped entirely (never followed, never
+    /// counted as transcripts — a link's `lstat` size is the link's, not the file's). nil when
+    /// the directory cannot be opened.
+    static func list(_ path: String) -> [(String, Bool)]? {
+        guard let d = opendir(path) else { return nil }
         defer { closedir(d) }
         var out: [(String, Bool)] = []
         while let e = readdir(d) {
@@ -115,9 +127,11 @@ struct TranscriptWalk {
             }
             if name == "." || name == ".." { continue }
             var isDir = e.pointee.d_type == UInt8(DT_DIR)
+            if e.pointee.d_type == UInt8(DT_LNK) { continue }
             if e.pointee.d_type == UInt8(DT_UNKNOWN) {
                 var st = stat()
-                isDir = lstat(path + "/" + name, &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR
+                guard lstat(path + "/" + name, &st) == 0, (st.st_mode & S_IFMT) != S_IFLNK else { continue }
+                isDir = (st.st_mode & S_IFMT) == S_IFDIR
             }
             out.append((name, isDir))
         }

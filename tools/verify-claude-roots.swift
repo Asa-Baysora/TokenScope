@@ -175,6 +175,44 @@ struct RootChecks {
             expect(norm(w.walk(full: true).all) == after, "walk(\(kind)) still equals enumerator after mutations")
         }
 
+        // Symlinked transcripts are skipped by both the enumerator and the walk.
+        do {
+            let lr = tmp.appendingPathComponent("walk-links", isDirectory: true)
+            try fm.createDirectory(at: lr.appendingPathComponent("p"), withIntermediateDirectories: true)
+            let real = lr.resolvingSymlinksInPath().appendingPathComponent("p/real.jsonl")
+            try Data("x\n".utf8).write(to: real)
+            try fm.createSymbolicLink(at: real.deletingLastPathComponent().appendingPathComponent("ln.jsonl"), withDestinationURL: real)
+            let root = lr.resolvingSymlinksInPath()
+            var w = TranscriptWalk(root: root, kind: .primary)
+            expect(w.walk(full: true).all == [real.path], "walk skips a symlinked .jsonl: \(w.knownFiles)")
+            expect(ClaudeProjectRoots.enumerateTranscripts(root: root, kind: .primary).map(\.path.self).filter { $0.hasSuffix("ln.jsonl") }.isEmpty,
+                   "enumerator skips a symlinked .jsonl")
+        }
+
+        // opendir failure (injected): the directory keeps its recorded state and children and is retried.
+        do {
+            final class Box { var failing = Set<String>() }
+            let box = Box()
+            let fr = tmp.appendingPathComponent("walk-fail", isDirectory: true)
+            try fm.createDirectory(at: fr.appendingPathComponent("d"), withIntermediateDirectories: true)
+            let root = fr.resolvingSymlinksInPath()
+            let d = root.appendingPathComponent("d")
+            try Data("x\n".utf8).write(to: d.appendingPathComponent("a.jsonl"))
+            var w = TranscriptWalk(root: root, kind: .primary, lister: { path in
+                box.failing.contains(path) ? nil : TranscriptWalk.list(path)
+            })
+            expect(w.walk(full: false).added == [d.path + "/a.jsonl"], "failure test: first pass finds a.jsonl")
+            box.failing = [d.path]
+            try Data("x\n".utf8).write(to: d.appendingPathComponent("b.jsonl"))   // bumps d's mtime
+            let failed = w.walk(full: false)
+            expect(failed.added.isEmpty && failed.dirsListed == 0, "failed opendir lists nothing")
+            expect(w.knownFiles == [d.path + "/a.jsonl"], "failed opendir keeps previously known children: \(w.knownFiles)")
+            expect(w.walk(full: true).all.sorted() == [d.path + "/a.jsonl"], "failed full pass still keeps known children")
+            box.failing = []
+            let retry = w.walk(full: false)
+            expect(retry.added == [d.path + "/b.jsonl"], "next pass retries the directory (mtime not recorded): \(retry.added)")
+        }
+
         print("claude-roots checks passed")
     }
 }
