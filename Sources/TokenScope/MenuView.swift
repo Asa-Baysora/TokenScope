@@ -1543,7 +1543,7 @@ struct MenuView: View {
     }
 
     /// One "Latest calls" row: consecutive calls to the same model in the same session (and with
-    /// the same outcome) collapse into one, newest first.
+    /// the same failed/not-failed outcome) collapse into one, newest first.
     private struct CallGroup: Identifiable {
         let id: UUID
         let newest: UsageEvent
@@ -1565,7 +1565,8 @@ struct MenuView: View {
             let e = ev[i]; i -= 1
             if e.shadowed { continue }
             if var last = groups.last, last.newest.model == e.model, last.newest.sessionId == e.sessionId,
-               last.newest.provider == e.provider, last.newest.status == e.status {
+               last.newest.provider == e.provider, (last.newest.status == .failed) == (e.status == .failed) {
+                // Only failed vs not-failed splits a group: running / unfinalized / succeeded do not.
                 last.count += 1
                 last.input += e.inputTokens; last.output += e.outputTokens
                 last.cacheRead += e.cacheReadTokens; last.cacheCreate += e.cacheCreationTokens
@@ -1658,7 +1659,8 @@ struct MenuView: View {
 
     private func callHelp(_ g: CallGroup) -> String {
         let e = g.newest
-        var parts = [e.provider.displayName, operationLabel(e.operation), e.status.rawValue]
+        var parts = [e.provider.displayName, operationLabel(e.operation), e.displayStatus()]
+        if e.isUnfinalized() { parts.append("never finalized (no stop reason): output is an estimate") }
         if g.count > 1 { parts.append("\(g.count) consecutive calls, newest shown") }
         if e.tokenAccuracy == .unknown {
             parts.append(e.inputTokens == 0 && e.outputTokens == 0

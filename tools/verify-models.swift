@@ -42,6 +42,20 @@ struct ModelChecks {
         let decoded = try JSONDecoder().decode(UsageEvent.self, from: JSONEncoder().encode(operational))
         try expect(decoded == operational, "operational UsageEvent round trip")
 
+        // A transcript message with no stop_reason stays .running: after a few minutes it is "unfinalized".
+        let t0 = Date(timeIntervalSince1970: 1_000_000)
+        func running(_ source: EventSource, status: CallStatus = .running) -> UsageEvent {
+            UsageEvent(timestamp: t0, provider: .claudeCode, source: source, model: "claude-opus-5-5", sessionId: "s",
+                       projectName: nil, inputTokens: 1, outputTokens: 2, cacheReadTokens: 0,
+                       cacheCreationTokens: 0, reasoningTokens: 0, tokenAccuracy: .estimated, status: status)
+        }
+        let r = running(.transcript)
+        try expect(!r.isUnfinalized(now: t0.addingTimeInterval(120)) && r.displayStatus(now: t0.addingTimeInterval(120)) == "running"
+                   && r.isUnfinalized(now: t0.addingTimeInterval(301)) && r.displayStatus(now: t0.addingTimeInterval(301)) == "unfinalized"
+                   && !running(.proxy).isUnfinalized(now: t0.addingTimeInterval(900))
+                   && !running(.transcript, status: .succeeded).isUnfinalized(now: t0.addingTimeInterval(900)),
+                   "a transcript event still .running after 5 min is unfinalized; proxy / finished events never are")
+
         let partial = UsageEvent(
             timestamp: Date(timeIntervalSince1970: 30), provider: .ollama,
             source: .transcript, model: "qwen", sessionId: "s", projectName: nil,

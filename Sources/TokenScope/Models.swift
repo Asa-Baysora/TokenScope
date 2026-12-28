@@ -258,6 +258,21 @@ struct UsageEvent: Identifiable, Codable, Equatable {
     }
 }
 
+extension UsageEvent {
+    /// A transcript message that never receives a `stop_reason` stays `.running` forever. After
+    /// this long no call is really still streaming: the UI treats it as an unfinalized estimate.
+    static let unfinalizedAfter: TimeInterval = 5 * 60
+
+    func isUnfinalized(now: Date = Date()) -> Bool {
+        source == .transcript && status == .running && now.timeIntervalSince(timestamp) > Self.unfinalizedAfter
+    }
+
+    /// Status word for display ("unfinalized" instead of a stale "running").
+    func displayStatus(now: Date = Date()) -> String {
+        isUnfinalized(now: now) ? "unfinalized" : status.rawValue
+    }
+}
+
 /// Metadata Ollama.app persists for a completed assistant message. TokenScope
 /// intentionally never selects the message content or thinking columns: the
 /// desktop database does not store Ollama's prompt_eval_count/eval_count, so
