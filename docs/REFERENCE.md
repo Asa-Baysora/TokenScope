@@ -767,8 +767,11 @@ Exactly one copy is counted:
   `"Ollama Desktop"`; else the transcript
   title; LM Studio → `"LM Studio · <model>"`; Codex → `"Codex · <project>"` or
   `"Codex session <id8>"`; else `"Session <id8>"`.
-- `menuTitle` — a live `↓<compact output>` if a call updated within **8 s**, else
-  today's `input+output` compacted.
+- `menuTitle(includeCache:)` — a live `↓<compact output>` if a call updated within **8 s**,
+  else today's tokens compacted under the ONE app-wide token definition (`ChartIncludeCache`:
+  fresh input + output, plus cache reads/writes when on). The cache holds both variants per
+  (calendar day, events mutation); `TokenScopeApp` observes the setting so toggling it rebuilds
+  the bar bitmap.
 
 ### 7.7 Persistence & the clock
 - `usage-events-v2.jsonl` — versioned shared journal for non-replayable Ollama proxy,
@@ -819,7 +822,17 @@ model's rates), `projects(in:provider:)` (per resolved project with per-branch s
 (Today → same clock span yesterday; 7 days → the contiguous preceding window of equal length;
 nil when that window starts before `eventsCutoff`, so always nil for 28 days),
 `advisorTotals(in:)` (consults, usage, mean prompt size per consult), `events(from:to:)`.
-Checked in `tools/verify-store.swift` §6.
+`topProject(in:includeCache:)` is a one-dictionary pass for the Usage chip (the full
+`projects(in:)` is ~8x costlier and only the Projects drill-in needs it). `ActiveSession.title`
+uses `sessionTitle(for:sample:)` (the sessions-list rule; its "<project> · HH:mm" fallback uses
+the first event inside the queried span). Checked in `tools/verify-store.swift` §6.
+
+**One token definition (UI).** "Tokens" = fresh input + output, plus cache reads and writes when
+`ChartIncludeCache` is on. The menu bar, Usage headline, provider bars/rows, model rows, projects,
+sessions and History models all use it (`MenuView.tokens(_:)`); the headline names the unit
+("tokens in/out" / "tokens incl. cache"). Dollars are always "≈ $X API-equivalent" estimates at
+public list prices as of `Pricing.asOf`; unpriced Claude/Codex calls are counted ("· N calls
+unpriced"), a slice with nothing priceable (local models) shows nothing, never $0.
 
 ---
 
@@ -892,6 +905,13 @@ green, `60...85%` amber, `>85%` red. Percentage TEXT uses darker light-mode vari
 (`LimitColors.text`: #1E7B3C / #9A5A00 / #C42B30) because the bright fills fail contrast
 on white; dark mode keeps the bright colors.
 
+**Pace line.** Claude cells whose `LimitsManager.pace(for:)` is non-nil add a second 10 pt line
+under the reset line from `LimitRailPresentation.paceText`: `→100% ~15:40` (local time; another
+day: `→100% Fri 12:40`, no `~`, to fit ~85 pt at four cells). Amber (`LimitColors.text(.warning)`)
+only when `reachesBeforeReset == true`; informational gray when the projection lands after the
+reset; nothing when pace is nil or the cell is stale. All cells share the compact spacing (top 8,
+bottom 5) so labels stay aligned; the rail stays 81 pt. Fixture: `SNAPSHOT_PACE=1`.
+
 **Stale readings.** `LimitRailReading.stale` is set when the source has an error
 (`errorMessage` on the claude.ai / ChatGPT cookie managers) or `resetsAt` is in the past
 (`LimitRailPresentation.isStale`, pure, `now` injected). The managers keep the last
@@ -921,17 +941,27 @@ inline because `NSScrollView` is invisible to `ImageRenderer`. Tab/detail transi
 use a 150 ms ease-in-out animation and become immediate with Reduce Motion.
 
 ### 9.4 Activity (`now`) facet
-- **Now**: either "Idle — no call in flight" (gray dot) or, per live call,
-  provider/model/operation + `↑ input ↓ ~estimated-output`; plus loaded Ollama and LM
-  Studio models with provider and available runtime metadata.
-- **Latest calls** section: the **8** most recent **non-shadowed** events (not
-  period-scoped), including operation, failed state/HTTP code, accuracy marker, and
-  available duration or throughput.
+- **Now**: in-flight calls first (Ollama proxy only, with spinner; provider/model/operation +
+  `↑ input ↓ ~estimated-output`), then **Active in the last 15 min** from
+  `activeSessions(since:)` (up to 4 rows, `+ N more`): green dot under 2 min since the last call,
+  provider mark, session title (sessions-list fallback rule), project · relative time, and fresh
+  in+out tokens · calls in that span. "Idle" only when both are empty. Loaded Ollama/LM Studio
+  models follow.
+- **Latest calls**: up to **8** rows from the most recent **non-shadowed** events (not
+  period-scoped), found by walking `events` backwards (stops once 8 groups are complete).
+  Consecutive calls with the same provider, model, session and outcome collapse into one row
+  (`× N`, summed tokens). Second line: operation · session title (project when no session).
+  Detail `↑in ↓out` (cache in `.help`), failed state/HTTP code, accuracy marker, and a single
+  call's duration/throughput.
 
 ### 9.5 Usage facet
 - Default resting facet. Plain-SwiftUI Today / 7 Days / 28 Days selector.
-- Large monospaced headline = fresh input/output plus cache when the cache preference
-  is enabled. Cost is intentionally absent until a real pricing table exists.
+- Large monospaced headline under the one token definition, with its unit beside it ("tokens
+  incl. cache" / "tokens in/out"). Under it one 11 pt `.secondary` line: `≈ $X API-equivalent`
+  (+ `· N calls unpriced`; `.help` explains list prices as of `Pricing.asOf`, subscription not
+  billed this way) and `▲/▼ N% vs previous 7 days` / `vs same time yesterday` (only when
+  `previousPeriodTotals` is non-nil and non-empty; never for 28 days). They share one line when
+  short (`UsageFacetLayout.moneyLines`), else stack. Hidden by Settings → "Show API-equivalent $".
 - Compact provider bars lead to a provider/model detail facet. The set is
   **data-driven**: every origin enabled in Settings that has usage in the period, so
   Ollama and LM Studio appear alongside Claude Code and Codex. `splitMax` spans the
@@ -958,7 +988,24 @@ use a 150 ms ease-in-out animation and become immediate with Reduce Motion.
   displayed honestly: all-unmetered providers/models/sessions say **"tokens
   unavailable"** / **"no token data"**, mixed ones append `· N unmetered` — the UI
   never fabricates a `↑ 0 ↓ 0`. (Same rule `callDetail` applies in Latest calls.)
-- Bottom chips show fresh tokens, cache tokens, and the top attributed project.
+- Bottom chips: `fresh in/out`, `cache read`, `cache write`, and `top project` (resolved name,
+  tail-truncated, + its total; taps through to the **Projects** drill-in). Below them, the top 3
+  sessions of the period (dot, title, total; same ranking as the sessions drill-in) and
+  `All sessions ›`. The facet is a fixed 304 pt, so `UsageFacetLayout.plan` (pure, checked in
+  `verify-models`) gives the chart plot 44–85 pt and adds session rows only as far as they fit:
+  typically 1–2 with one provider, none with 2+ providers (then the link only, or nothing when even
+  the link does not fit; Sessions stays reachable from the Projects drill-in's `Sessions ›`).
+  The bar chart carries a dashed horizontal **average** line labelled `avg 72M/day` (completed
+  days; none for Today or Grouped bars).
+- **Projects drill-in** (`SNAPSHOT_DETAIL=projects`): projects ranked by the headline token
+  definition: total, share of period, calls, ≈ $, and its git branches nested (top 3 by tokens,
+  the rest as `+ N more branches`); top 8 projects.
+- **Providers drill-in, Claude:** `Main thread` / `Subagents` rows (tokens, share, calls, ≈ $),
+  an `Advisor` row (consults · ≈ $ · average context · "uncached"; its tokens are inside Main),
+  and, when subagents exist, one counterfactual line "Subagent tokens at <mainModel> rates: ≈ $Y
+  (estimate) vs ≈ $X actual" (same tokens, not a savings claim; omitted when the main model or any
+  subagent call is unpriced). Model rows: name, tokens, share of provider, then `↑ ↓ · calls ·
+  N% thinking · ≈ $`; ranked by the headline definition.
 - **Session drill-in**: an origin filter pill row (All / Claude / Codex / Ollama / LM Studio,
   `SessionOriginFilter`), then up to **6** sessions (`+ N more`), **ranked by the tokens
   shown** (`UsageStore.sessions(in:includeCache:)`, cache follows `ChartIncludeCache`;
@@ -973,9 +1020,10 @@ use a 150 ms ease-in-out animation and become immediate with Reduce Motion.
   exact split. Cell **hue** = OKLab `blend(...)` weighted by each provider's share;
   **opacity** = `0.32 + 0.68·√(day/maxInWindow)` (0.32 floor for any non-zero day, 1.0
   at the busiest day). Zero days and future days render as faint gray / clear.
-- **Model performance** (titled **Models · last 28 days** when no model has speed data): up to five models ranked by observed calls. The shared
-  `PerformanceAggregator` reports median tokens/sec, TTFT, duration, and failure count
-  only where events actually contain each metric; unsupported values are never faked.
+- **Models · last 28 days**: up to five models (all providers) ranked by the headline token
+  definition: tokens, share, ≈ $ (or "unpriced"); `+ N more models`. Calls, in/out, cache split and
+  (where the runtime reports them) the `PerformanceAggregator` medians (tok/s, TTFT) are in `.help`;
+  unsupported metrics are never faked.
 
 ### 9.7 Settings facet
 Five resting rows drill into one settings panel at a time:
@@ -986,7 +1034,7 @@ Five resting rows drill into one settings panel at a time:
 - **Menu bar shows:** five checkboxes → `MenuBarItems` and the gauge-style pills
   (`MenuBarGaugeStyle`). The root row's subtitle is built from the actual selection.
 - **Provider colors:** seven swatches + hex field per provider, Reset.
-- **Usage chart:** cache toggle, chart switches (Bars/Line, Hide weekends, Stacked/Grouped),
+- **Usage chart:** "Count cache in totals, chart & heatmap" and "Show API-equivalent $" toggles, chart switches (Bars/Line, Hide weekends, Stacked/Grouped),
   and legacy supporting-detail visibility controls.
 - **Notifications:** Claude thresholds, Codex thresholds, Anthropic status changes,
   OpenAI status changes.
@@ -1018,7 +1066,10 @@ viewport without `ScrollView`, because `NSScrollView` will not draw in `ImageRen
 coverage without changing production data sources. It waits (up to 30 s) for
 `store.replayComplete` (set by `replayFinished`), then settles 1.5 s for Codex/pollers,
 instead of a fixed 8 s sleep that under-waited on a first-run backfill. Env var semantics
-are unchanged. Usage-tab totals carry a leading `~` (+ tooltip) when any contributing
+are unchanged. Further switches: `SNAPSHOT_DETAIL=providers|sessions|projects`,
+`SNAPSHOT_PACE=1` (Claude rail cells get a pace fixture: 5h amber, 7d informational),
+`SNAPSHOT_SCROLL=<pt>` (shift the clipped facet up to inspect below the fold),
+`SNAPSHOT_TIMING=1` (prints the ImageRenderer view-render time). Usage-tab totals carry a leading `~` (+ tooltip) when any contributing
 call's output is estimated (`Totals.estimated`).
 
 ---
@@ -1099,7 +1150,8 @@ View-bound; the rest are read directly.
 | `BarChartStyle` | String | `stacked` | chart stacked vs grouped (bar mode) |
 | `UsageChartMode` | String | `bar` | usage chart: `bar` (per-provider bars) vs `line` (sparkline) |
 | `HideWeekends` | Bool | `false` | weekend filter (daily views) |
-| `ChartIncludeCache` | Bool | `true` | include cache tokens in chart & heatmap |
+| `ChartIncludeCache` | Bool | `true` | THE token definition for every surface (menu bar, headline, provider/model/project/session rows, chart, heatmap); Settings label "Count cache in totals, chart & heatmap" |
+| `ShowAPIDollars` | Bool | `true` | show every ≈ $ API-equivalent figure; off hides them all (Settings → Usage chart → "Show API-equivalent $") |
 | `CollapsedSections` | String (CSV) | `""` | collapsed section ids |
 | `HiddenSections` | String (CSV) | `""` | hidden section ids |
 | `HiddenFrontPageOrigins` | String (CSV) | `""` | origins switched off for the front-page split (`Settings → Usage chart → Show on front page`); the headline total still counts every origin |
@@ -1382,6 +1434,7 @@ the rationale lives here.
 |---|---|
 | `TokenScopeApp.swift` | `@main` dispatch, `AppServices` wiring, `MenuBarExtra` scene, menu-bar image assembly, `--snapshot/--gauges/--menubar` |
 | `Models.swift` | `UsageOrigin`, `EventSource`, `UsageEvent`, `LiveCall`, `Totals`, `SessionAgg`, `StatsPeriod`, `DayStat`, `DayAgg` |
+| `UsageFacetLayout.swift` | pure height budget for the Usage summary facet (plot 44–85 pt, session rows) |
 | `UsageStoreInsights.swift` / `UsageBreakdown.swift` | on-demand totals/delegation/projects/active sessions/previous period/advisor; see §7.9 |
 | `Pricing.swift` | API-equivalent list prices + `Pricing.cost(of:)` (nil = unpriced); see §7.8 |
 | `ProjectResolver.swift` | cwd → git-root project name (worktrees folded, cached) |

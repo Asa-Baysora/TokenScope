@@ -27,7 +27,7 @@ swift build -c release                       # compile
 ./build-app.sh                               # build TokenScope.app (bundle + icon)
 
 # Pure regression suites (framework-free so CommandLineTools-only Macs work):
-swiftc Sources/TokenScope/Models.swift Sources/TokenScope/LimitRailPresentation.swift Sources/TokenScope/EventReconciler.swift Sources/TokenScope/PerformanceAggregator.swift Sources/TokenScope/ProcessReaper.swift Sources/TokenScope/Fmt.swift Sources/TokenScope/PollSupport.swift Sources/TokenScope/LimitPace.swift tools/verify-models.swift -o /tmp/tokenscope-model-checks && /tmp/tokenscope-model-checks
+swiftc Sources/TokenScope/Models.swift Sources/TokenScope/LimitRailPresentation.swift Sources/TokenScope/EventReconciler.swift Sources/TokenScope/PerformanceAggregator.swift Sources/TokenScope/ProcessReaper.swift Sources/TokenScope/Fmt.swift Sources/TokenScope/PollSupport.swift Sources/TokenScope/LimitPace.swift Sources/TokenScope/UsageFacetLayout.swift tools/verify-models.swift   # also rail pace text, facet height budget, Fmt.usd/share -o /tmp/tokenscope-model-checks && /tmp/tokenscope-model-checks
 swiftc Sources/TokenScope/Models.swift Sources/TokenScope/HTTPRequestScanner.swift Sources/TokenScope/HTTPIdentityEncodingRewriter.swift Sources/TokenScope/HTTPResponseFramer.swift Sources/TokenScope/ResponseScanner.swift tools/verify-protocols.swift -o /tmp/tokenscope-protocol-checks && /tmp/tokenscope-protocol-checks
 swiftc Sources/TokenScope/Models.swift Sources/TokenScope/LMStudioEventParser.swift tools/verify-lmstudio.swift -o /tmp/tokenscope-lmstudio-checks && /tmp/tokenscope-lmstudio-checks
 swiftc Sources/TokenScope/ClaudeProjectRoots.swift Sources/TokenScope/TranscriptWalk.swift tools/verify-claude-roots.swift -o /tmp/tokenscope-roots-checks && /tmp/tokenscope-roots-checks
@@ -44,7 +44,8 @@ swiftc Sources/TokenScope/PollSupport.swift tools/verify-lightness.swift -o /tmp
 SNAPSHOT_PERIOD=month SNAPSHOT_HIDE_WEEKENDS=1 .build/release/TokenScope --snapshot /tmp/menu-28d.png
 # SNAPSHOT_PERIOD=today|week|month, SNAPSHOT_HIDE_WEEKENDS=0|1, SNAPSHOT_BAR_STYLE=stacked|grouped, SNAPSHOT_INCLUDE_CACHE=0|1, SNAPSHOT_CHART_MODE=bar|line
 # SNAPSHOT_TAB=usage|now|history|settings, SNAPSHOT_LIMITS=all|three|two|one|none|stale
-# SNAPSHOT_DETAIL=providers|sessions (Usage drill-ins), SNAPSHOT_PANEL=connections|menuBar|colors|chart|notifications (Settings panels)
+# SNAPSHOT_DETAIL=providers|sessions|projects (Usage drill-ins), SNAPSHOT_PANEL=connections|menuBar|colors|chart|notifications (Settings panels)
+# SNAPSHOT_PACE=1 (rail pace fixture), SNAPSHOT_SCROLL=<pt> (see below the fold), SNAPSHOT_TIMING=1 (view render ms)
 # Switches write the bare binary's `TokenScope` defaults and PERSIST between runs: set every switch explicitly in a render script.
 
 # Full redesign checkpoint (requires a complete Xcode toolchain):
@@ -142,6 +143,11 @@ reason (`MenuView(snapshotInline: true)`).
   bars/dials use `LimitColors.fill`. Stale limits (`LimitRailPresentation.isStale`) render
   dimmed/gray everywhere. Never put a bare `Divider()` in an overlay (draws vertical).
   Chart switches are plain pills in Settings (no Picker/Toggle for them).
+- **One token definition.** "Tokens" = fresh input + output, plus cache when `ChartIncludeCache`
+  is on — menu bar (`menuTitle(includeCache:)`), headline, provider/model/project/session rows,
+  History models. Never add a surface with its own rule. Every $ is "≈ $X API-equivalent" (an
+  ESTIMATE; `ShowAPIDollars` hides all), say "· N calls unpriced", never $0 for unpriced/local.
+  The Usage summary's plot height / session rows come from `UsageFacetLayout` (fixed 304 pt facet).
 - **Notifications** must be gated on `Bundle.main.bundleIdentifier != nil` —
   `UNUserNotificationCenter.current()` raises an NSException in the bare
   `--snapshot` binary. See `Notifier.available`.
@@ -225,8 +231,8 @@ Idle CPU must stay near zero. Measured regressions that were fixed; don't undo:
   watcher timers carry 0.3 s leeway (coalescing) — watcher logic counts ticks, never
   assumes an exact 1 s cadence.
 - **Today total is cached, not re-filtered.** `events` is sorted, so
-  `events(in:)` binary-searches the window start (`EventRange`), and `menuTitle`
-  reads a cache keyed on (calendar day) and cleared by `events.didSet` (any
+  `events(in:)` binary-searches the window start (`EventRange`), and `menuTitle(includeCache:)`
+  reads a cache (both token definitions) keyed on (calendar day) and cleared by `events.didSet` (any
   ingest/shadow/trim/fold) and a one-shot midnight timer. Never filter all events
   per scene re-run.
 - **Publish only on significant change.** Limits/status managers follow the same
