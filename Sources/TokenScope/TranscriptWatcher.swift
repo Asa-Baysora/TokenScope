@@ -395,7 +395,7 @@ final class TranscriptWatcher {
             return
         }
         let observations = parser.parse(
-            TranscriptIO.data(raw), fileKey: ctx.path, fileSession: ctx.fileSession,
+            TranscriptIO.data(raw), fileKey: ctx.path, fileSession: ctx.fileSession, root: ctx.root,
             mtime: { ctx.mtime() })
         for obs in observations { route(obs.event, key: obs.dedupKey, root: ctx.root) }
     }

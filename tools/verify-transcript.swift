@@ -181,6 +181,12 @@ struct TranscriptChecks {
         let viaAgentId = p.parse(line(id: "r4", ts: t1, block: ["type": "text", "text": "x"], stop: "end_turn",
                                       extraLine: ["agentId": "a1"]), fileKey: "/a/b.jsonl", fileSession: "fs", mtime: mt)[0].event
         expect(viaPath.isSubagent && viaAgentId.isSubagent, "subagents/ path component and agentId mark subagents")
+        // Only the part under the transcript root counts: a root inside a `subagents` dir is not a flag.
+        let underRoot = p.parse(line(id: "r6", ts: t1, block: ["type": "text", "text": "x"], stop: "end_turn"),
+                                fileKey: "/w/subagents/projects/-p/s.jsonl", fileSession: "fs", root: "/w/subagents/projects", mtime: mt)[0].event
+        let subUnderRoot = p.parse(line(id: "r7", ts: t1, block: ["type": "text", "text": "x"], stop: "end_turn"),
+                                   fileKey: "/w/subagents/projects/-p/s/subagents/agent-1.jsonl", fileSession: "fs", root: "/w/subagents/projects", mtime: mt)[0].event
+        expect(!underRoot.isSubagent && subUnderRoot.isSubagent, "isSubagent tests the path relative to the transcript root")
         let clamped = p.parse(line(id: "r5", ts: t1, block: ["type": "text", "text": "x"], stop: "end_turn",
                                    extraUsage: ["cache_creation": ["ephemeral_1h_input_tokens": 9_999]]),
                               fileKey: "/a/b.jsonl", fileSession: "fs", mtime: mt)[0].event

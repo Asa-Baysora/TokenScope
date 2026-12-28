@@ -69,13 +69,23 @@ struct ClaudeTranscriptParser {
     /// A finalized (exact) line is never capped — it is the API's own count.
     static let maxEstimatedOutput = 128_000
 
+    static func relativePath(_ path: String, root: String?) -> Substring {
+        guard let root, !root.isEmpty else { return path[...] }
+        let prefix = root.hasSuffix("/") ? root : root + "/"
+        // Keep a leading "/" so "<root>/subagents/x.jsonl" still matches "/subagents/".
+        return path.hasPrefix(prefix) ? path[path.index(path.startIndex, offsetBy: prefix.count - 1)...] : path[...]
+    }
+
     static func estimateTokens(chars: Int) -> Int {
         (chars + charsPerToken - 1) / charsPerToken
     }
 
     /// `fileKey` identifies the file for timestamp carry-forward; `mtime` is
     /// consulted lazily, only when no earlier timestamp exists.
-    mutating func parse(_ data: Data, fileKey: String, fileSession: String,
+    /// `root` (the transcript root the file lives under) makes the `/subagents/` path test run on
+    /// the path RELATIVE to the root, so a root that itself sits under a `subagents` directory
+    /// does not flag every transcript. nil = test the whole `fileKey`.
+    mutating func parse(_ data: Data, fileKey: String, fileSession: String, root: String? = nil,
                         mtime: () -> Date?) -> [Observation] {
         guard let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return [] }
 
@@ -114,7 +124,7 @@ struct ClaudeTranscriptParser {
         let session = obj["sessionId"] as? String ?? fileSession
         let project = (obj["cwd"] as? String).map { projects.project(forCwd: $0) }
         let isSubagent = obj["isSidechain"] as? Bool == true || obj["agentId"] is String
-            || fileKey.contains("/subagents/")
+            || Self.relativePath(fileKey, root: root).contains("/subagents/")
         let agentType = intern(obj["attributionAgent"] as? String)
         let gitBranch = intern(obj["gitBranch"] as? String)
         let provider = UsageOrigin.classifyClaudeCode(model: model)
