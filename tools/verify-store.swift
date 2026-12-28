@@ -555,6 +555,35 @@ struct StoreChecks {
             check(store.previousPeriodTotals(for: .month, now: nowI) == nil, "previous (28 days): nil, not inside the live window")
             check(store.previousPeriodRange(for: .week, now: nowI) != nil && store.previousPeriodRange(for: .month, now: nowI) == nil,
                   "previous: 7 days has a window inside the live 28 days, 28 days does not")
+            // DST (injected calendar): the previous Today window is the same WALL-CLOCK span yesterday.
+            var ny = Calendar(identifier: .gregorian); ny.timeZone = TimeZone(identifier: "America/New_York")!
+            func local(_ y: Int, _ m: Int, _ d: Int, _ h: Int, _ mi: Int) -> Date {
+                ny.date(from: DateComponents(year: y, month: m, day: d, hour: h, minute: mi))!
+            }
+            // Fall back (Nov 1 2026 is 25 h long): late in the day the old elapsed-seconds rule overran into today.
+            let fbNow = local(2026, 11, 1, 23, 30), fbStart = ny.startOfDay(for: fbNow)
+            let fb = store.previousPeriodRange(for: .today, now: fbNow, calendar: ny)
+            check(fb?.start == local(2026, 10, 31, 0, 0) && fb?.end == local(2026, 10, 31, 23, 30) && (fb?.end ?? .distantFuture) <= fbStart,
+                  "previous (Today), fall-back day: same wall clock yesterday, never overlapping today (\(String(describing: fb)))")
+            // The previous day is the 25 h one: clamped to its own end.
+            let afterNow = local(2026, 11, 2, 23, 59)
+            let fb2 = store.previousPeriodRange(for: .today, now: afterNow, calendar: ny)
+            check(fb2?.end == local(2026, 11, 1, 23, 59), "previous (Today), day after fall-back: 23:59 yesterday (\(String(describing: fb2?.end)))")
+            // Spring forward (Mar 8 2026 is 23 h long): noon today pairs with noon yesterday, not 11:00.
+            let sfNow = local(2026, 3, 8, 12, 0)
+            let sf = store.previousPeriodRange(for: .today, now: sfNow, calendar: ny)
+            check(sf?.end == local(2026, 3, 7, 12, 0), "previous (Today), spring-forward day: noon pairs with noon (\(String(describing: sf?.end)))")
+
+            // History watermark: a window reaching below any watermark (Claude, Codex) has no previous period.
+            check(store.previousPeriodRange(for: .today, now: nowI) != nil && store.previousPeriodRange(for: .week, now: nowI) != nil,
+                  "previous: available before any watermark moves")
+            store.replayFinished(coverThrough: tI.addingTimeInterval(-3 * 86_400)); pump()
+            check(store.previousPeriodRange(for: .today, now: nowI) != nil, "previous (Today): yesterday is above a 3-day-old watermark")
+            check(store.previousPeriodRange(for: .week, now: nowI) == nil && store.previousPeriodTotals(for: .week, now: nowI) == nil,
+                  "previous (7 days): nil when its window dips below the Claude watermark")
+            store.mergeCodexHistorical([:], coverThrough: tI.addingTimeInterval(-43_200)); pump()
+            check(store.previousPeriodRange(for: .today, now: nowI) == nil,
+                  "previous (Today): nil when the Codex watermark is above yesterday's start")
             check(store.eventsAreSorted, "insights fixtures kept events sorted")
         }
 

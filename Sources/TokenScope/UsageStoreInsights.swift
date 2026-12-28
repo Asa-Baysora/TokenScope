@@ -96,11 +96,15 @@ extension UsageStore {
     // MARK: previous period
 
     /// The window that sits "before" `period`, or nil when it is not fully inside the live
-    /// window (`eventsCutoff`): Today → the same clock span yesterday; 7 / 28 days → the
-    /// immediately preceding window of equal length (ending where the current one starts).
-    /// The 28-day period therefore never has one.
-    func previousPeriodRange(for period: StatsPeriod, now: Date = Date()) -> DateInterval? {
-        let cal = Calendar.current
+    /// window: Today → the same wall-clock span yesterday (`now` minus one CALENDAR day, clamped
+    /// to yesterday's own bounds, so a 23/25-hour DST day neither overlaps today nor drifts an
+    /// hour); 7 / 28 days → the immediately preceding window of equal length (ending where the
+    /// current one starts). nil too when any part of the window lies before `eventsCutoff` or
+    /// before ANY history watermark (Claude per root / floor, Codex): events below a watermark
+    /// were folded out of the live window, so the comparison would be partial. The 28-day period
+    /// therefore never has one.
+    func previousPeriodRange(for period: StatsPeriod, now: Date = Date(),
+                             calendar cal: Calendar = .current) -> DateInterval? {
         let dayStart = cal.startOfDay(for: now)
         let start = period == .today
             ? dayStart
@@ -109,18 +113,22 @@ extension UsageStore {
         guard length > 0 else { return nil }
         let prevStart: Date, prevEnd: Date
         if period == .today {
-            guard let y = cal.date(byAdding: .day, value: -1, to: dayStart) else { return nil }
-            prevStart = y; prevEnd = y.addingTimeInterval(length)
+            guard let y = cal.date(byAdding: .day, value: -1, to: dayStart),
+                  let sameClock = cal.date(byAdding: .day, value: -1, to: now) else { return nil }
+            prevStart = y; prevEnd = min(max(sameClock, y), dayStart)
         } else {
             prevStart = start.addingTimeInterval(-length); prevEnd = start
         }
-        guard prevStart >= HistoryFold.cutoff(now: now) else { return nil }
+        guard prevStart >= HistoryFold.cutoff(now: now, calendar: cal), prevEnd > prevStart else { return nil }
+        let watermark = ([historyCompleteThrough, codexHistoryCompleteThrough]
+            + Array(rootHistoryCompleteThrough.values)).max() ?? .distantPast
+        guard prevStart >= watermark else { return nil }
         return DateInterval(start: prevStart, end: prevEnd)
     }
 
     func previousPeriodTotals(for period: StatsPeriod, provider: UsageOrigin? = nil,
-                              now: Date = Date()) -> UsageBreakdown? {
-        guard let r = previousPeriodRange(for: period, now: now) else { return nil }
+                              now: Date = Date(), calendar: Calendar = .current) -> UsageBreakdown? {
+        guard let r = previousPeriodRange(for: period, now: now, calendar: calendar) else { return nil }
         var b = UsageBreakdown()
         for e in events(from: r.start, to: r.end) where provider == nil || e.provider == provider { b.add(e) }
         return b
