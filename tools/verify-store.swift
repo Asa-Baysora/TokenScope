@@ -498,8 +498,8 @@ struct StoreChecks {
             check(d.byModel.first { $0.model == "claude-haiku-5-5" }?.subagent.calls == 1
                   && d.byModel.first { $0.model == "claude-opus-5-5" }?.main.calls == 2, "delegation: by-model split")
             let cf = (100.0 * 4 + 400 * 20) / 1e6 + (2_000.0 * 4 + 1_000 * 20 + 5_000 * 0.20) / 1e6 + (700.0 * 4 + 300 * 20) / 1e6
-            check(d.estimatedSubagentCostAtMainModelRates != nil && abs(d.estimatedSubagentCostAtMainModelRates! - cf) < 1e-9,
-                  "delegation: counterfactual = subagent tokens at the main model's rates (\(String(describing: d.estimatedSubagentCostAtMainModelRates)) vs \(cf))")
+            _ = cf
+            check(d.subagentCounterfactual == nil, "delegation: no counterfactual while a subagent call is unpriced (the sides would not be comparable)")
             check(d.subagent.unpricedCalls == 1, "delegation: unpriced subagent call surfaced")
 
             // projects
@@ -585,6 +585,47 @@ struct StoreChecks {
             check(store.previousPeriodRange(for: .today, now: nowI) == nil,
                   "previous (Today): nil when the Codex watermark is above yesterday's start")
             check(store.eventsAreSorted, "insights fixtures kept events sorted")
+        }
+
+        // 7. Advisor attribution + counterfactual, active-session token definition (own scratch store).
+        do {
+            wipe()
+            let store = UsageStore()
+            let nowI = Date()
+            let t1 = cal.startOfDay(for: nowI).addingTimeInterval(1)
+            func ce(_ t: Date, _ model: String, sub: Bool = false, input: Int = 0, output: Int = 0, cr: Int = 0, cw: Int = 0,
+                    session: String = "sA", acc: MetricAccuracy = .exact) -> UsageEvent {
+                UsageEvent(timestamp: t, provider: .claudeCode, source: .transcript, model: model, sessionId: session,
+                           projectName: "RepoA", inputTokens: input, outputTokens: output, cacheReadTokens: cr,
+                           cacheCreationTokens: cw, reasoningTokens: 0, tokenAccuracy: acc, isSubagent: sub,
+                           gitBranch: "main", cacheCreation1hTokens: 0)
+            }
+            var n = 0
+            func add(_ e: UsageEvent) { n += 1; store.addTranscriptEvent(e, dedupKey: "adv\(n)"); pump() }
+            add(ce(t1, "claude-opus-5-5", input: 1_000, output: 2_000, cr: 50_000, cw: 10_000))
+            add(ce(t1.addingTimeInterval(1), "claude-opus-5-5", input: 500, output: 1_000, acc: .estimated))
+            add(ce(t1.addingTimeInterval(2), "claude-sonnet-5-5", sub: true, input: 100, output: 400, cr: 2_000, session: "sB"))
+            add(ce(t1.addingTimeInterval(3), "claude-haiku-5-5", sub: true, input: 2_000, output: 1_000, cr: 5_000, session: "sB"))
+            add(ce(t1.addingTimeInterval(4), "claude-opus-5-5 (advisor)", input: 10_000, output: 1_500, session: "sA"))
+            add(ce(t1.addingTimeInterval(5), "claude-opus-5-5 (advisor)", sub: true, input: 8_000, output: 900, session: "sB"))
+            add(ce(t1.addingTimeInterval(6), "claude-opus-5-5 (advisor)", sub: true, input: 6_000, output: 700, session: "sB"))
+            let d = store.delegation(in: .today)
+            let own = (100.0 * 2 + 400 * 10 + 2_000 * 0.10) / 1e6 + (2_000.0 * 0.10 + 1_000 * 0.50 + 5_000 * 0.01) / 1e6
+            let atMain = (100.0 * 4 + 400 * 20 + 2_000 * 0.20) / 1e6 + (2_000.0 * 4 + 1_000 * 20 + 5_000 * 0.20) / 1e6
+            let cf = d.subagentCounterfactual
+            check(d.mainModel == "claude-opus-5-5" && cf?.calls == 2
+                  && abs((cf?.atOwnRates ?? -1) - own) < 1e-12 && abs((cf?.atMainModelRates ?? -1) - atMain) < 1e-12,
+                  "counterfactual: advisor consults excluded from BOTH sides (own \(String(describing: cf?.atOwnRates)) vs \(own), main \(String(describing: cf?.atMainModelRates)) vs \(atMain))")
+            check(d.subagent.calls == 4 && d.main.calls == 3, "delegation: advisor consults sit in the thread that made them (main \(d.main.calls), sub \(d.subagent.calls))")
+            let adv = store.advisorTotals(in: .today)
+            check(adv.consults == 3 && adv.inMainThread == 1 && adv.inSubagents == 2, "advisor: consults split main \(adv.inMainThread) / subagent \(adv.inSubagents)")
+            let act = store.activeSessions(since: t1.addingTimeInterval(-1))
+            let sA = act.first { $0.sessionId == "sA" }
+            check(sA?.freshTokens == 1_000 + 2_000 + 500 + 1_000 + 10_000 + 1_500 && sA?.cacheTokens == 60_000 && sA?.estimatedCalls == 1,
+                  "active: fresh + cache accumulated separately, estimated calls counted (\(String(describing: sA?.freshTokens))/\(String(describing: sA?.cacheTokens))/\(String(describing: sA?.estimatedCalls)))")
+            check(store.topProject(in: .today, includeCache: false)?.estimatedCalls == 1, "topProject: carries its estimated-call count")
+            let prevTokens = store.previousPeriodTokenTotals(for: .week, now: nowI)
+            check(prevTokens == nil || (prevTokens!.costUSD == 0 && prevTokens!.unpricedCalls == 0), "previous tokens-only totals carry no pricing")
         }
 
         print(failures == 0 ? "store checks passed" : "store checks FAILED: \(failures)")

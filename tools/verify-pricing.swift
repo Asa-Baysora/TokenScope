@@ -63,6 +63,22 @@ struct PricingChecks {
         for p in [UsageOrigin.ollama, .codex, .lmStudio] {
             check(Pricing.cost(of: ev("claude-opus-5-5", input: M, provider: p)) == nil, "\(p) never priced")
         }
+        // Memoized lookups: repeat calls agree (hit and miss, nil cached), also from several threads.
+        for m in ["Claude-Opus-5-5 (advisor)", "claude-opus-5-6", "qwen3:8b"] {
+            check(Pricing.rates(forModel: m) == Pricing.rates(forModel: m) && Pricing.baseModelID(m) == Pricing.baseModelID(m),
+                  "memo: \(m) stable across calls")
+        }
+        check(Pricing.rates(forModel: "claude-opus-5-5 (advisor)") == Pricing.table["claude-opus-5-5"]
+              && Pricing.rates(forModel: "claude-opus-5-6") == nil, "memo: hit returns the table row, miss stays nil")
+        var bad = 0
+        let lock = NSLock()
+        DispatchQueue.concurrentPerform(iterations: 8) { i in
+            for j in 0..<2_000 {
+                let m = j % 3 == 0 ? "claude-opus-5-5" : "model-\(i)-\(j % 50)"
+                if (Pricing.rates(forModel: m) != nil) != (j % 3 == 0) { lock.lock(); bad += 1; lock.unlock() }
+            }
+        }
+        check(bad == 0, "memo: concurrent lookups stay correct")
         check(Pricing.asOf.count == 10, "asOf is an ISO date")
         print(failures == 0 ? "pricing checks passed" : "pricing checks FAILED: \(failures)")
         exit(failures == 0 ? 0 : 1)

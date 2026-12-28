@@ -29,7 +29,14 @@ struct UsageBreakdown: Equatable {
     /// Everything the model processed for these calls.
     var allTokens: Int { headlineTokens + cacheRead + cacheWrite }
 
-    mutating func add(_ e: UsageEvent) {
+    mutating func add(_ e: UsageEvent) { add(e, cost: Pricing.cost(of: e)) }
+
+    /// Token fields and call counts only: no pricing, no unpriced count (`costUSD` stays 0).
+    mutating func addTokens(_ e: UsageEvent) { add(e, cost: nil, priced: false) }
+
+    /// `cost` precomputed by the caller (`Pricing.cost(of:)`) so one event feeding several
+    /// breakdowns (project + branch) is priced once.
+    mutating func add(_ e: UsageEvent, cost: Double?, priced: Bool = true) {
         let cw1h = min(max(e.cacheCreation1hTokens, 0), e.cacheCreationTokens)
         freshInput += e.inputTokens
         output += e.outputTokens
@@ -39,7 +46,8 @@ struct UsageBreakdown: Equatable {
         reasoning += e.reasoningTokens
         calls += 1
         if e.tokenAccuracy == .estimated { estimatedCalls += 1 }
-        if let c = Pricing.cost(of: e) {
+        guard priced else { return }
+        if let c = cost {
             costUSD += c
         } else if e.provider == .claudeCode || e.provider == .codex {
             unpricedCalls += 1

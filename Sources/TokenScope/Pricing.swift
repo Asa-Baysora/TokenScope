@@ -49,6 +49,10 @@ enum Pricing {
     /// Lowercased, minus the " (advisor)" suffix and any `[1m]`-style context suffix, so
     /// advisor events price as their base model.
     static func baseModelID(_ model: String) -> String {
+        memo.base(model) { computeBaseModelID(model) }
+    }
+
+    private static func computeBaseModelID(_ model: String) -> String {
         var m = model.lowercased()
         if m.hasSuffix(ClaudeTranscriptParser.advisorModelSuffix) {
             m.removeLast(ClaudeTranscriptParser.advisorModelSuffix.count)
@@ -57,7 +61,42 @@ enum Pricing {
         return m.trimmingCharacters(in: .whitespaces)
     }
 
-    static func rates(forModel model: String) -> ModelRates? { table[baseModelID(model)] }
+    static func rates(forModel model: String) -> ModelRates? {
+        memo.rates(model) { table[baseModelID(model)] }
+    }
+
+    /// Memo of the pure string functions above, keyed by the raw model string (lowercasing +
+    /// trimming ran twice per event in the Projects drill-in). Their results depend only on the
+    /// string and the static `table`, so nothing here can go stale across store changes. Lock
+    /// protected (callers: main-thread views, parsers/tests on other threads); a few dozen
+    /// distinct model strings in practice, cleared if a pathological feed ever exceeds the cap.
+    private final class Memo {
+        private let lock = NSLock()
+        private var bases: [String: String] = [:]
+        private var rateCache: [String: ModelRates?] = [:]
+        private static let cap = 1_024
+
+        func base(_ key: String, _ make: () -> String) -> String {
+            lock.lock(); defer { lock.unlock() }
+            if let v = bases[key] { return v }
+            let v = make()
+            if bases.count >= Self.cap { bases.removeAll() }
+            bases[key] = v
+            return v
+        }
+
+        func rates(_ key: String, _ make: () -> ModelRates?) -> ModelRates? {
+            lock.lock()
+            if let v = rateCache[key] { lock.unlock(); return v }
+            lock.unlock()
+            let v = make()   // outside the lock: `make` re-enters `base`
+            lock.lock(); defer { lock.unlock() }
+            if rateCache.count >= Self.cap { rateCache.removeAll() }
+            rateCache[key] = .some(v)
+            return v
+        }
+    }
+    private static let memo = Memo()
 
     /// API-equivalent cost of one call, or nil ("unpriced"). Cache-write tokens are
     /// split by `cacheCreation1hTokens` (the remainder is 5-minute); events recorded

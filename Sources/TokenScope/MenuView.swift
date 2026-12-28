@@ -552,14 +552,16 @@ struct MenuView: View {
         // One scan for dollars/unpriced; the previous window is nil for 28 days (and whenever
         // it is not fully inside the live window), in which case no comparison is shown.
         let slice = store.breakdown(in: period)
-        let previous = store.previousPeriodTotals(for: period)
+        let previous = store.previousPeriodTokenTotals(for: period)
         let moneyText = moneyLine(slice)
         let compareText = comparisonLine(headline, previous: previous)
         // Every origin the user hasn't switched off that actually has usage in
         // this period (so the split reconciles with the headline above it).
         let split = frontPageSplit
         let splitMax = max(split.map(\.value).max() ?? 1, 1)
-        let spark = usageSparkValues
+        // The sparkline series is only needed (and only computed) in line mode; bar mode builds
+        // its own series once via `chartBars`.
+        let spark = (isHidden(.chart) || chartModeRaw == "bar") ? [] : usageSparkValues
         let peak = spark.enumerated().max { $0.element < $1.element }
         let topProject = store.topProject(in: period, includeCache: chartIncludeCache)
         let sessionList = isHidden(.sessions) ? [] : store.sessions(in: period, includeCache: chartIncludeCache)
@@ -595,7 +597,7 @@ struct MenuView: View {
 
             if lines == 1 {
                 HStack(spacing: 6) {
-                    if let moneyText { moneyView(moneyText) }
+                    if let moneyText { moneyView(moneyText, estimated: slice.estimatedCalls) }
                     if moneyText != nil, compareText != nil { Spacer(minLength: 6) }
                     if let compareText { compareView(compareText) }
                     Spacer(minLength: 0)
@@ -603,7 +605,7 @@ struct MenuView: View {
                 .padding(.bottom, 8)
             } else if lines == 2 {
                 VStack(alignment: .leading, spacing: 2) {
-                    if let moneyText { moneyView(moneyText) }
+                    if let moneyText { moneyView(moneyText, estimated: slice.estimatedCalls) }
                     if let compareText { compareView(compareText) }
                 }
                 .padding(.bottom, 8)
@@ -617,17 +619,18 @@ struct MenuView: View {
                             BrandMarkView(origin: only.origin, size: 11)
                             Text(frontPageLabel(only.origin)).font(.system(size: 12))
                             Spacer()
-                            Text(Fmt.compact(only.value))
+                            Text(est(only.estimated) + Fmt.compact(only.value))
                                 .font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary)
+                                .help(estimateHelp(only.estimated))
                         }
                     }
                     .buttonStyle(.plain)
                     .padding(.bottom, 8)
-                    .accessibilityLabel("\(frontPageLabel(only.origin)), \(Fmt.compact(only.value)) tokens. Show providers and models.")
+                    .accessibilityLabel("\(frontPageLabel(only.origin)), \(only.estimated > 0 ? "about " : "")\(Fmt.compact(only.value)) tokens. Show providers and models.")
                 } else {
                     VStack(spacing: 7) {
                         ForEach(split, id: \.origin.rawValue) { entry in
-                            providerUsageBar(entry.origin, value: entry.value, maxValue: splitMax)
+                            providerUsageBar(entry.origin, value: entry.value, estimated: entry.estimated, maxValue: splitMax)
                         }
                     }
                     .padding(.bottom, 8)
@@ -685,9 +688,10 @@ struct MenuView: View {
                                     .font(.system(size: 12, weight: .medium))
                                     .lineLimit(1).truncationMode(.tail)
                                 if let topProject {
-                                    Text(Fmt.compact(topProject.tokens))
+                                    Text(est(topProject.estimatedCalls) + Fmt.compact(topProject.tokens))
                                         .font(.system(size: 11, design: .monospaced))
                                         .foregroundStyle(.secondary).fixedSize()
+                                        .help(estimateHelp(topProject.estimatedCalls))
                                 }
                             }
                         }
@@ -730,11 +734,11 @@ struct MenuView: View {
             Circle().fill(s.isActive ? Color.green : Color.gray.opacity(0.35)).frame(width: 6, height: 6)
             Text(s.title).font(.system(size: 12)).lineLimit(1).truncationMode(.tail)
             Spacer(minLength: 4)
-            Text(unmetered ? "—" : Fmt.compact(sessionTokens(s)))
+            Text(unmetered ? "—" : est(s.totals.estimated) + Fmt.compact(sessionTokens(s)))
                 .font(.system(size: 12, weight: .semibold, design: .monospaced)).fixedSize()
         }
         .frame(height: 17)
-        .help(sessionDetail(s))
+        .help(sessionDetail(s) + (s.totals.estimated > 0 ? " · " + estimateHelp(s.totals.estimated) : ""))
         .accessibilityElement(children: .combine)
         .accessibilityLabel(sessionAccessibility(s, unmetered: unmetered))
     }
@@ -765,9 +769,10 @@ struct MenuView: View {
         return "\(arrow) \(Int(abs(pct).rounded()))% vs \(label)"
     }
 
-    private func moneyView(_ text: String) -> some View {
+    private func moneyView(_ text: String, estimated: Int = 0) -> some View {
         Text(text).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
-            .help("API-equivalent: what these tokens would cost at public API list prices (as of \(Pricing.asOf)). It is an estimate; you pay a subscription, not this amount. Calls on models without a list price are left out and counted as unpriced.")
+            .help("API-equivalent: what these tokens would cost at public API list prices (as of \(Pricing.asOf)). It is an estimate; you pay a subscription, not this amount. Calls on models without a list price are left out and counted as unpriced."
+                  + (estimated > 0 ? " \(estimated) call\(estimated == 1 ? "" : "s") in this period have estimated output tokens, so this figure is a floor." : ""))
     }
 
     private func compareView(_ text: String) -> some View {
@@ -813,7 +818,7 @@ struct MenuView: View {
         .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.05)))
     }
 
-    private func providerUsageBar(_ provider: UsageOrigin, value: Int, maxValue: Int) -> some View {
+    private func providerUsageBar(_ provider: UsageOrigin, value: Int, estimated: Int, maxValue: Int) -> some View {
         Button { animateFacetChange { usageDetail = .providers } } label: {
             VStack(spacing: 4) {
                 HStack(spacing: 6) {
@@ -821,7 +826,8 @@ struct MenuView: View {
                     Text(frontPageLabel(provider))
                         .font(.system(size: 12))
                     Spacer()
-                    Text(Fmt.compact(value)).font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary)
+                    Text(est(estimated) + Fmt.compact(value)).font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary)
+                        .help(estimateHelp(estimated))
                 }
                 GeometryReader { geo in
                     ZStack(alignment: .leading) {
@@ -835,7 +841,7 @@ struct MenuView: View {
         }
         .buttonStyle(.plain)
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(frontPageLabel(provider)), \(Fmt.compact(value)) tokens. Show providers and models.")
+        .accessibilityLabel("\(frontPageLabel(provider)), \(estimated > 0 ? "about " : "")\(Fmt.compact(value)) tokens. Show providers and models.")
     }
 
     private func usageTokens(for provider: UsageOrigin) -> Int {
@@ -845,6 +851,8 @@ struct MenuView: View {
     struct FrontPageEntry {
         let origin: UsageOrigin
         let value: Int
+        /// Calls in `value` whose output is estimated (the total shows "~").
+        var estimated = 0
     }
 
     /// Origins to bar on the summary page: enabled in Settings and non-zero for
@@ -853,7 +861,10 @@ struct MenuView: View {
     private var frontPageSplit: [FrontPageEntry] {
         UsageOrigin.allCases
             .filter { !isOriginHidden($0) }
-            .map { FrontPageEntry(origin: $0, value: usageTokens(for: $0)) }
+            .map { o -> FrontPageEntry in
+                let t = store.totals(for: o, in: period)
+                return FrontPageEntry(origin: o, value: tokens(t), estimated: t.estimated)
+            }
             .filter { $0.value > 0 }
     }
 
@@ -983,8 +994,9 @@ struct MenuView: View {
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Text(p.project).font(.system(size: 13)).lineLimit(1).truncationMode(.tail)
                         Spacer(minLength: 4)
-                        Text(Fmt.compact(tokens(p.usage)))
+                        Text(est(p.usage.estimatedCalls) + Fmt.compact(tokens(p.usage)))
                             .font(.system(size: 12, weight: .semibold, design: .monospaced)).fixedSize()
+                            .help(estimateHelp(p.usage.estimatedCalls))
                     }
                     Text(projectDetail(p.usage, of: periodTotal))
                         .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
@@ -995,8 +1007,9 @@ struct MenuView: View {
                             Text(b.branch).font(.system(size: 11)).foregroundStyle(.secondary)
                                 .lineLimit(1).truncationMode(.tail)
                             Spacer(minLength: 4)
-                            Text(Fmt.compact(tokens(b.usage)))
+                            Text(est(b.usage.estimatedCalls) + Fmt.compact(tokens(b.usage)))
                                 .font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary).fixedSize()
+                                .help(estimateHelp(b.usage.estimatedCalls))
                             Text(Fmt.share(tokens(b.usage), of: tokens(p.usage)))
                                 .font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary)
                                 .frame(width: 34, alignment: .trailing)
@@ -1005,7 +1018,7 @@ struct MenuView: View {
                     }
                     if branches.count > 3 {
                         let rest = branches.dropFirst(3)
-                        Text("+ \(rest.count) more branch\(rest.count == 1 ? "" : "es") · \(Fmt.compact(rest.reduce(0) { $0 + tokens($1.usage) }))")
+                        Text("+ \(rest.count) more branch\(rest.count == 1 ? "" : "es") · \(est(rest.reduce(0) { $0 + $1.usage.estimatedCalls }))\(Fmt.compact(rest.reduce(0) { $0 + tokens($1.usage) }))")
                             .font(.system(size: 11)).foregroundStyle(.secondary).padding(.leading, 10).padding(.top, 2)
                     }
                 }
@@ -1065,7 +1078,7 @@ struct MenuView: View {
                                 BrandMarkView(origin: r.provider, size: 10)
                                 Text(r.model).font(.system(size: 12)).lineLimit(1).truncationMode(.tail)
                                 Spacer(minLength: 4)
-                                Text(r.unmetered ? "—" : Fmt.compact(r.tokens))
+                                Text(r.unmetered ? "—" : est(r.totals.estimated) + Fmt.compact(r.tokens))
                                     .font(.system(size: 11, weight: .medium, design: .monospaced)).fixedSize()
                                 Text(r.unmetered ? "" : Fmt.share(r.tokens, of: periodTotal))
                                     .font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary)
@@ -1119,6 +1132,7 @@ struct MenuView: View {
                      "↑ \(Fmt.compact(r.totals.input)) ↓ \(Fmt.compact(r.totals.output))",
                      "cache \(Fmt.compact(r.totals.cacheRead)) read / \(Fmt.compact(r.totals.cacheCreate)) written"]
         if let d = dollarText(r.usage) { parts.append(d + " API-equivalent estimate") }
+        if r.totals.estimated > 0 { parts.append(estimateHelp(r.totals.estimated)) }
         if let perf { parts.append(modelPerformanceDetail(perf)) }
         return parts.joined(separator: " · ")
     }
@@ -1516,17 +1530,22 @@ struct MenuView: View {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     Text(title).font(.system(size: 12, weight: .medium)).lineLimit(1).truncationMode(.tail)
                     Spacer(minLength: 4)
-                    Text("\(Fmt.compact(s.freshTokens)) · \(s.calls == 1 ? "1 call" : "\(s.calls) calls")")
+                    Text("\(est(s.estimatedCalls))\(Fmt.compact(activeTokens(s))) · \(s.calls == 1 ? "1 call" : "\(s.calls) calls")")
                         .font(.system(size: 11, design: .monospaced)).fixedSize()
                 }
                 Text([s.project, relativeTime(s.lastActivity)].compactMap { $0 }.joined(separator: " · "))
                     .font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1)
             }
         }
-        .help("\(s.lastModel) · fresh input + output in the last 15 min (cache not counted) · last call \(relativeTime(s.lastActivity))")
+        .help("\(s.lastModel) · " + (chartIncludeCache ? "tokens incl. cache" : "fresh input + output (cache not counted)")
+              + " in the last 15 min · last call \(relativeTime(s.lastActivity))"
+              + (s.estimatedCalls > 0 ? " · " + estimateHelp(s.estimatedCalls) : ""))
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(title), \(Fmt.compact(s.freshTokens)) tokens in \(s.calls) calls, last active \(relativeTime(s.lastActivity))\(recent ? ", active now" : "")")
+        .accessibilityLabel("\(title), \(s.estimatedCalls > 0 ? "about " : "")\(Fmt.compact(activeTokens(s))) tokens in \(s.calls) calls, last active \(relativeTime(s.lastActivity))\(recent ? ", active now" : "")")
     }
+
+    /// Same token definition as every other surface (cache follows `ChartIncludeCache`).
+    private func activeTokens(_ s: ActiveSession) -> Int { tokens(fresh: s.freshTokens, cache: s.cacheTokens) }
 
     private func loadedModelDetail(_ m: LoadedModel) -> String {
         var parts = [m.provider.displayName]
@@ -2018,11 +2037,27 @@ struct MenuView: View {
     /// `ChartIncludeCache` is on. Every surface (menu bar, headline, provider/model/project/
     /// session rows) goes through this or the equivalent `UsageBreakdown` form below.
     private func tokens(_ t: Totals) -> Int {
-        t.input + t.output + (chartIncludeCache ? t.cacheRead + t.cacheCreate : 0)
+        tokens(fresh: t.input + t.output, cache: t.cacheRead + t.cacheCreate)
     }
 
     private func tokens(_ b: UsageBreakdown) -> Int {
-        chartIncludeCache ? b.allTokens : b.headlineTokens
+        tokens(fresh: b.headlineTokens, cache: b.cacheRead + b.cacheWrite)
+    }
+
+    /// The definition itself: fresh input + output, plus cache when `ChartIncludeCache` is on.
+    private func tokens(fresh: Int, cache: Int) -> Int {
+        fresh + (chartIncludeCache ? cache : 0)
+    }
+
+    /// "~" in front of a total that includes calls with estimated output (a floor).
+    private func est(_ estimatedCalls: Int) -> String { estimatedCalls > 0 ? "~" : "" }
+
+    /// Tooltip for a "~" total ("" when nothing is estimated). Dollar figures built from the same
+    /// calls are floors too.
+    private func estimateHelp(_ estimatedCalls: Int) -> String {
+        estimatedCalls > 0
+            ? "~ means \(estimatedCalls) call\(estimatedCalls == 1 ? "" : "s") in this total have estimated output tokens (counted from visible text before final usage arrived); the token total, and any ≈ $ figure built from it, is a floor."
+            : ""
     }
 
     /// "≈ $12.34" for a priced slice; nil when dollars are switched off, the slice has nothing
@@ -2063,10 +2098,10 @@ struct MenuView: View {
             let total = tokens(d.main) + tokens(d.subagent)
             VStack(alignment: .leading, spacing: 4) {
                 delegationRow("Main thread", d.main, total: total,
-                              help: "Calls made by the session you are talking to (includes advisor consults).")
+                              help: "Calls made by the session you are talking to, including the advisor consults it made (\(adv.inMainThread) in this period). Advisor consults made by subagents are counted under Subagents.")
                 if d.subagent.calls > 0 {
                     delegationRow("Subagents", d.subagent, total: total,
-                                  help: "Calls made by subagents (Task tool, background agents).")
+                                  help: "Calls made by subagents (Task tool, background agents), including the advisor consults they made (\(adv.inSubagents) in this period).")
                 }
                 if adv.consults > 0 {
                     VStack(alignment: .leading, spacing: 0) {
@@ -2079,15 +2114,13 @@ struct MenuView: View {
                         Text(advisorDetail(adv))
                             .font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1)
                     }
-                    .help("Advisor consults are a stronger model's side calls; their tokens are already counted in Main thread. The prompt is sent fresh each time, not from cache.")
+                    .help("Advisor consults are a stronger model's side calls. Their tokens are counted in whichever thread made the consult: \(adv.inMainThread) in the main thread, \(adv.inSubagents) in subagents. The prompt is sent fresh each time, not from cache.")
                 }
-                if showDollars, d.subagent.calls > 0, d.subagent.unpricedCalls == 0,
-                   d.subagent.costUSD > 0, let main = d.mainModel,
-                   let counterfactual = d.estimatedSubagentCostAtMainModelRates {
-                    Text("Subagent tokens at \(main) rates: ≈\u{00A0}\(Fmt.usd(counterfactual)) (estimate) vs ≈\u{00A0}\(Fmt.usd(d.subagent.costUSD)) actual")
+                if showDollars, let main = d.mainModel, let cf = d.subagentCounterfactual, cf.atOwnRates > 0 {
+                    Text("Subagent tokens at \(main) rates: ≈\u{00A0}\(Fmt.usd(cf.atMainModelRates)) vs ≈\u{00A0}\(Fmt.usd(cf.atOwnRates)) at their own rates (estimates)")
                         .font(.system(size: 10)).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
-                        .help("Same tokens, same cache split, priced at the main-thread model's API list rates (as of \(Pricing.asOf)). A what-if estimate, not a measured saving.")
+                        .help("Same tokens, same cache split, priced at API list rates (as of \(Pricing.asOf)): once at the main-thread model's rates, once at the rates of the models that actually ran the subagent calls. Both are what-if estimates at list prices (you pay a subscription), not a bill and not a measured saving. Advisor consults are left out of both sides.")
                 }
             }
             .padding(.leading, 17).padding(.vertical, 4)
@@ -2099,7 +2132,8 @@ struct MenuView: View {
             HStack(spacing: 6) {
                 Text(name).font(.system(size: 11)).foregroundStyle(.secondary)
                 Spacer(minLength: 4)
-                Text(Fmt.compact(tokens(u))).font(.system(size: 11, weight: .medium, design: .monospaced)).fixedSize()
+                Text(est(u.estimatedCalls) + Fmt.compact(tokens(u))).font(.system(size: 11, weight: .medium, design: .monospaced)).fixedSize()
+                    .help(estimateHelp(u.estimatedCalls))
                 Text(Fmt.share(tokens(u), of: total))
                     .font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary)
                     .frame(width: 34, alignment: .trailing)
@@ -2131,8 +2165,9 @@ struct MenuView: View {
                         Text(r.model).font(.system(size: 11)).foregroundStyle(.secondary)
                             .lineLimit(1).truncationMode(.tail)
                         Spacer(minLength: 4)
-                        Text(unmetered ? "—" : Fmt.compact(tokens(r.totals)))
+                        Text(unmetered ? "—" : est(r.totals.estimated) + Fmt.compact(tokens(r.totals)))
                             .font(.system(size: 11, weight: .medium, design: .monospaced)).fixedSize()
+                            .help(estimateHelp(r.totals.estimated))
                         Text(unmetered ? "" : Fmt.share(tokens(r.totals), of: providerTotal))
                             .font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary)
                             .frame(width: 34, alignment: .trailing)
@@ -2186,9 +2221,10 @@ struct MenuView: View {
                 Text(p.displayName).font(.system(size: 12, weight: .medium)).fixedSize()
                 Spacer()
                 if t.calls > 0, t.unmetered < t.calls {
-                    Text(Fmt.compact(tokens(t)))
+                    Text(est(t.estimated) + Fmt.compact(tokens(t)))
                         .font(.system(size: 12, weight: .semibold, design: .monospaced)).fixedSize()
-                        .help(chartIncludeCache ? "Tokens incl. cache (the app-wide definition)" : "Tokens in/out (the app-wide definition)")
+                        .help((chartIncludeCache ? "Tokens incl. cache (the app-wide definition)" : "Tokens in/out (the app-wide definition)")
+                              + (t.estimated > 0 ? ". " + estimateHelp(t.estimated) : ""))
                 }
                 Text(t.calls == 0 ? "—" : calls(t.calls))
                     .font(.system(size: 12)).foregroundStyle(.secondary).monospacedDigit()
@@ -2265,7 +2301,7 @@ struct MenuView: View {
                         HStack(alignment: .firstTextBaseline, spacing: 8) {
                             Text(s.title).font(.system(size: 13)).lineLimit(1).truncationMode(.tail)
                             Spacer(minLength: 4)
-                            Text(unmetered ? "—" : Fmt.compact(sessionTokens(s)))
+                            Text(unmetered ? "—" : est(s.totals.estimated) + Fmt.compact(sessionTokens(s)))
                                 .font(.system(size: 12, weight: .semibold, design: .monospaced))
                                 .fixedSize()
                         }
@@ -2273,7 +2309,7 @@ struct MenuView: View {
                             .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
                     }
                 }
-                .help(sessionDetail(s))
+                .help(sessionDetail(s) + (s.totals.estimated > 0 ? " · " + estimateHelp(s.totals.estimated) : ""))
                 .accessibilityElement(children: .combine)
                 .accessibilityLabel(sessionAccessibility(s, unmetered: unmetered))
             }
@@ -2294,7 +2330,7 @@ struct MenuView: View {
     }
 
     private func sessionAccessibility(_ s: SessionAgg, unmetered: Bool) -> String {
-        let size = unmetered ? "token counts unavailable" : "\(Fmt.compact(sessionTokens(s))) tokens"
+        let size = unmetered ? "token counts unavailable" : "\(s.totals.estimated > 0 ? "about " : "")\(Fmt.compact(sessionTokens(s))) tokens"
         let project = s.project.map { ", project \($0)" } ?? ""
         return "\(s.title), \(size)\(project), last active \(relativeTime(s.lastActivity))\(s.isActive ? ", active now" : "")"
     }
