@@ -549,7 +549,7 @@ struct MenuView: View {
         let splitMax = max(split.map(\.value).max() ?? 1, 1)
         let spark = usageSparkValues
         let peak = spark.enumerated().max { $0.element < $1.element }
-        let topProject = store.projects(in: period).first { $0.project != UsageStore.noProjectLabel }
+        let topProject = store.topProject(in: period, includeCache: chartIncludeCache)
         let sessionList = isHidden(.sessions) ? [] : store.sessions(in: period, includeCache: chartIncludeCache)
         let lines = UsageFacetLayout.moneyLines(dollarChars: moneyText?.count ?? 0,
                                                 compareChars: compareText?.count ?? 0)
@@ -673,7 +673,7 @@ struct MenuView: View {
                                     .font(.system(size: 12, weight: .medium))
                                     .lineLimit(1).truncationMode(.tail)
                                 if let topProject {
-                                    Text(Fmt.compact(tokens(topProject.usage)))
+                                    Text(Fmt.compact(topProject.tokens))
                                         .font(.system(size: 11, design: .monospaced))
                                         .foregroundStyle(.secondary).fixedSize()
                                 }

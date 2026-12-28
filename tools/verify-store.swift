@@ -511,6 +511,14 @@ struct StoreChecks {
                   "projects: per-branch breakdown")
             check(abs((bb?.usage.costUSD ?? -1) - (opus3 + haiku)) < 1e-9, "projects: cost per project")
             check(ps.first?.project == "RepoA", "projects: sorted by cost, descending")
+            let top = store.topProject(in: .today, includeCache: true)
+            let topExpected = ps.max { ($0.usage.allTokens, $1.project) < ($1.usage.allTokens, $0.project) }
+            check(top?.project == topExpected?.project && top?.tokens == topExpected?.usage.allTokens,
+                  "topProject: matches the biggest project by tokens incl. cache")
+            let topFresh = store.topProject(in: .today, includeCache: false)
+            let topFreshExpected = ps.max { ($0.usage.headlineTokens, $1.project) < ($1.usage.headlineTokens, $0.project) }
+            check(topFresh?.project == topFreshExpected?.project && topFresh?.tokens == topFreshExpected?.usage.headlineTokens,
+                  "topProject: fresh in/out definition")
 
             // active sessions
             let act = store.activeSessions(since: t1.addingTimeInterval(-1))
@@ -519,6 +527,8 @@ struct StoreChecks {
                   "active: fresh tokens + calls per session")
             check(act.first?.sessionId == "sA" && act.first?.lastModel == "claude-sonnet-5-5 (advisor)", "active: newest activity first, last model")
             check(store.activeSessions(since: t1.addingTimeInterval(60)).isEmpty, "active: nothing after the last event")
+            check(act.allSatisfy { !$0.title.isEmpty && !$0.title.contains(" · \($0.sessionId)") },
+                  "active: every session carries a display title (never a bare session id)")
 
             // advisor
             let adv = store.advisorTotals(in: .today)

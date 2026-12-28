@@ -179,6 +179,19 @@ extension UsageStore {
         }.sorted { ($0.usage.costUSD, $0.usage.allTokens, $1.project) > ($1.usage.costUSD, $1.usage.allTokens, $0.project) }
     }
 
+    /// The single biggest named project by tokens (`includeCache` = the app-wide token definition),
+    /// without building per-project breakdowns: one dictionary pass, cheap enough for the summary
+    /// page (the full `projects(in:)` costs ~8x more and is only needed by the Projects drill-in).
+    func topProject(in period: StatsPeriod, includeCache: Bool) -> (project: String, tokens: Int)? {
+        var by: [String: Int] = [:]
+        for e in events(in: period) {
+            guard let name = e.projectName, !name.isEmpty else { continue }
+            by[name, default: 0] += e.inputTokens + e.outputTokens
+                + (includeCache ? e.cacheReadTokens + e.cacheCreationTokens : 0)
+        }
+        return by.max { ($0.value, $1.key) < ($1.value, $0.key) }.map { ($0.key, $0.value) }
+    }
+
     // MARK: active sessions
 
     /// Sessions with any non-shadowed event at or after `cutoff` (e.g. `Date() - 15*60`),
