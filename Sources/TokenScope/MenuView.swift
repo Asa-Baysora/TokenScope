@@ -392,7 +392,8 @@ struct MenuView: View {
                 id: "\(provider.rawValue):\(window.id)", provider: provider, period: period,
                 label: "\(owner) \(displayDuration)",
                 utilization: window.utilization, resetsAt: window.resetsAt,
-                stale: stale, staleNote: stale ? (error ?? "Reset time has passed") : nil))
+                stale: stale, staleNote: stale ? (error ?? "Reset time has passed") : nil,
+                pace: provider == .claude ? limits.pace(for: window.id) : nil))
         }
 
         let codexError = codexUsesCookie ? chatGPTLimits.errorMessage : nil
@@ -465,6 +466,7 @@ struct MenuView: View {
         let resetLine = reading.stale
             ? "stale · reconnect"
             : LimitRailPresentation.resetText(reading.resetsAt)
+        let pace = LimitRailPresentation.paceText(reading.pace, stale: reading.stale)
         return VStack(alignment: .leading, spacing: 0) {
             Text(reading.label)
                 .font(.system(size: 11))
@@ -473,7 +475,7 @@ struct MenuView: View {
             Text(pct)
                 .font(.system(size: 15, weight: .semibold, design: .monospaced))
                 .foregroundStyle(textColor)
-                .padding(.top, 5).padding(.bottom, 4)
+                .padding(.top, 3).padding(.bottom, 3)
             GeometryReader { geo in
                 ZStack(alignment: .leading) {
                     Capsule().fill(Color.primary.opacity(0.09))
@@ -485,10 +487,17 @@ struct MenuView: View {
             Text(resetLine)
                 .font(.system(size: 10))
                 .foregroundStyle(.secondary)
-                .padding(.top, 7)
+                .padding(.top, 5)
                 .lineLimit(1)
+            if let pace {
+                // Amber only when the projection lands before the reset (the limit would bind).
+                Text(pace.text)
+                    .font(.system(size: 10, weight: pace.warn ? .semibold : .regular))
+                    .foregroundStyle(pace.warn ? LimitColors.text(.warning, dark: dark) : Color.secondary)
+                    .lineLimit(1)
+            }
         }
-        .padding(.horizontal, 6).padding(.top, 10).padding(.bottom, 9)
+        .padding(.horizontal, 6).padding(.top, 8).padding(.bottom, 5)
         .frame(maxWidth: .infinity, minHeight: 81, maxHeight: 81, alignment: .topLeading)
         .background(RoundedRectangle(cornerRadius: 11, style: .continuous)
             .fill(nearest ? fill.opacity(0.10) : Color.primary.opacity(0.035)))
@@ -497,7 +506,11 @@ struct MenuView: View {
         .opacity(reading.stale ? 0.45 : 1)
         .help(reading.stale
               ? "\(reading.label): last seen \(pct) used. \(reading.staleNote ?? "Data is stale"). Click to open Settings → Connections."
-              : "\(reading.label): \(pct) used\(nearest ? ", nearest limit" : "")")
+              : "\(reading.label): \(pct) used\(nearest ? ", nearest limit" : "")"
+                + (pace.map { p in
+                    ". At the recent burn rate (last hour) it reaches 100% \(p.text.dropFirst(6).drop(while: { $0 == "~" }))"
+                    + (p.warn ? ", before the window resets." : ", after the window resets.")
+                } ?? ""))
         .accessibilityElement(children: .combine)
         .accessibilityLabel(limitAccessibilityLabel(reading, pct: pct, nearest: nearest))
     }
@@ -507,7 +520,10 @@ struct MenuView: View {
             return "\(r.label) limit, last seen \(pct) used, stale. Reconnect in Settings."
         }
         let reset = LimitRailPresentation.resetText(r.resetsAt)
-        return "\(r.label) limit, \(pct) used, \(reset)\(nearest ? ", nearest limit" : "")"
+        let pace = LimitRailPresentation.paceText(r.pace, stale: false).map {
+            ", projected \($0.text.replacingOccurrences(of: "→", with: "to reach "))\($0.warn ? ", before reset" : "")"
+        } ?? ""
+        return "\(r.label) limit, \(pct) used, \(reset)\(pace)\(nearest ? ", nearest limit" : "")"
     }
 
     // MARK: - Redesigned facets
@@ -539,7 +555,7 @@ struct MenuView: View {
                                                 compareChars: compareText?.count ?? 0)
         let plan = UsageFacetLayout.plan(providerCount: isHidden(.providers) ? 0 : split.count,
                                          moneyLines: lines, sessionsAvailable: sessionList.count,
-                                         showSessions: !isHidden(.sessions))
+                                         showSessions: !isHidden(.sessions), showChart: !isHidden(.chart))
         return VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .center) {
                 periodSelector
@@ -1016,28 +1032,42 @@ struct MenuView: View {
     }
 
     private var historyFacet: some View {
-        let models = Array(PerformanceAggregator.summarizeByModel(store.events(in: .month)).prefix(5))
+        let rows = historyModelRows()
+        let periodTotal = rows.reduce(0) { $0 + $1.tokens }
+        let perf = Dictionary(
+            PerformanceAggregator.summarizeByModel(store.events(in: .month)).map { ("\($0.provider.rawValue)|\($0.model)", $0) },
+            uniquingKeysWith: { a, _ in a })
         return VStack(alignment: .leading, spacing: 0) {
             if !isHidden(.heatmap) {
                 facetLabel("Last 6 months").padding(.bottom, 8)
-                heatmapContent.padding(.bottom, 14)
+                heatmapContent.padding(.bottom, 10)
             }
             if !isHidden(.performance) {
-                facetLabel(models.contains { $0.medianTokensPerSecond != nil || $0.medianTimeToFirstTokenSeconds != nil }
-                           ? "Model performance · medians" : "Models · last 28 days").padding(.bottom, 7)
-                if models.isEmpty {
-                    emptyNote("No model performance data yet")
+                facetLabel("Models · last 28 days").padding(.bottom, 5)
+                if rows.isEmpty {
+                    emptyNote("No model usage yet")
                 } else {
-                    VStack(spacing: 7) {
-                        ForEach(models) { summary in
+                    VStack(spacing: 4) {
+                        ForEach(rows.prefix(5), id: \.key) { r in
                             HStack(spacing: 8) {
-                                BrandMarkView(origin: summary.provider, size: 10)
-                                Text(summary.model).font(.system(size: 12)).lineLimit(1)
-                                Spacer()
-                                Text(modelPerformanceDetail(summary))
-                                    .font(.system(size: 10, design: .monospaced))
-                                    .foregroundStyle(.secondary).lineLimit(1)
+                                BrandMarkView(origin: r.provider, size: 10)
+                                Text(r.model).font(.system(size: 12)).lineLimit(1).truncationMode(.tail)
+                                Spacer(minLength: 4)
+                                Text(r.unmetered ? "—" : Fmt.compact(r.tokens))
+                                    .font(.system(size: 11, weight: .medium, design: .monospaced)).fixedSize()
+                                Text(r.unmetered ? "" : Fmt.share(r.tokens, of: periodTotal))
+                                    .font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary)
+                                    .frame(width: 34, alignment: .trailing)
+                                Text(dollarText(r.usage).map { $0.replacingOccurrences(of: " + unpriced", with: "+") } ?? "")
+                                    .font(.system(size: 10, design: .monospaced)).foregroundStyle(.secondary)
+                                    .frame(width: 62, alignment: .trailing).lineLimit(1)
                             }
+                            .help(historyModelHelp(r, perf["\(r.provider.rawValue)|\(r.model)"]))
+                        }
+                        if rows.count > 5 {
+                            Text("+ \(rows.count - 5) more models")
+                                .font(.system(size: 10)).foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
                         }
                     }
                 }
@@ -1046,6 +1076,39 @@ struct MenuView: View {
                 emptyNote("History details are hidden — re-enable them in Settings")
             }
         }
+    }
+
+    private struct HistoryModelRow {
+        let provider: UsageOrigin
+        let model: String
+        var totals = Totals()
+        var usage = UsageBreakdown()
+        var key: String { "\(provider.rawValue)|\(model)" }
+        var unmetered: Bool { totals.unmetered == totals.calls }
+        var tokens = 0
+    }
+
+    /// 28-day models ranked by the app-wide token definition (all providers, one pass).
+    private func historyModelRows() -> [HistoryModelRow] {
+        var by: [String: HistoryModelRow] = [:]
+        for e in store.events(in: .month) {
+            let k = "\(e.provider.rawValue)|\(e.model)"
+            var r = by[k] ?? HistoryModelRow(provider: e.provider, model: e.model)
+            r.totals.add(e); r.usage.add(e)
+            by[k] = r
+        }
+        return by.values.map { r -> HistoryModelRow in
+            var r = r; r.tokens = tokens(r.totals); return r
+        }.sorted { $0.tokens == $1.tokens ? $0.model < $1.model : $0.tokens > $1.tokens }
+    }
+
+    private func historyModelHelp(_ r: HistoryModelRow, _ perf: ModelPerformanceSummary?) -> String {
+        var parts = ["\(r.provider.displayName) · \(calls(r.totals.calls))",
+                     "↑ \(Fmt.compact(r.totals.input)) ↓ \(Fmt.compact(r.totals.output))",
+                     "cache \(Fmt.compact(r.totals.cacheRead)) read / \(Fmt.compact(r.totals.cacheCreate)) written"]
+        if let d = dollarText(r.usage) { parts.append(d + " API-equivalent estimate") }
+        if let perf { parts.append(modelPerformanceDetail(perf)) }
+        return parts.joined(separator: " · ")
     }
 
     private func modelPerformanceDetail(_ summary: ModelPerformanceSummary) -> String {
@@ -1378,15 +1441,20 @@ struct MenuView: View {
         }
     }
 
+    /// Window for "Active in the last 15 min" (matches the sessions list's active dot).
+    private static let activeSpan: TimeInterval = 15 * 60
+
     @ViewBuilder private var liveContent: some View {
+        let active = store.activeSessions(since: Date().addingTimeInterval(-Self.activeSpan))
         VStack(alignment: .leading, spacing: 5) {
-            if store.liveCalls.isEmpty {
+            if store.liveCalls.isEmpty && active.isEmpty {
                 HStack(spacing: 7) {
                     Circle().fill(Color.gray.opacity(0.4)).frame(width: 7, height: 7)
-                    Text("Idle — no call in flight")
+                    Text("Idle")
                         .font(.system(size: 12)).foregroundStyle(.secondary)
                 }
             }
+            // In-flight calls (Ollama proxy only: transcripts only exist once a call finishes).
             ForEach(store.liveCalls) { c in
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small).scaleEffect(0.65).frame(width: 12, height: 12)
@@ -1400,6 +1468,15 @@ struct MenuView: View {
                     Spacer()
                     Text("↑ \(Fmt.compact(c.inputTokens))   ↓ \(accuracyPrefix(c.outputAccuracy))\(Fmt.compact(c.outputTokens))")
                         .font(.system(size: 12)).monospacedDigit()
+                }
+            }
+            if !active.isEmpty {
+                Text("Active in the last 15 min")
+                    .font(.system(size: 10, weight: .medium)).foregroundStyle(.secondary)
+                    .padding(.top, store.liveCalls.isEmpty ? 0 : 3)
+                ForEach(active.prefix(4)) { s in activeSessionRow(s) }
+                if active.count > 4 {
+                    Text("+ \(active.count - 4) more").font(.system(size: 10)).foregroundStyle(.secondary)
                 }
             }
             ForEach(store.loadedModels) { m in
@@ -1416,6 +1493,29 @@ struct MenuView: View {
         }
     }
 
+    private func activeSessionRow(_ s: ActiveSession) -> some View {
+        let recent = Date().timeIntervalSince(s.lastActivity) < 120
+        let title = s.title.isEmpty ? (s.name ?? s.project ?? "Session") : s.title
+        return HStack(alignment: .top, spacing: 7) {
+            Circle().fill(recent ? Color.green : Color.gray.opacity(0.35))
+                .frame(width: 7, height: 7).padding(.top, 4)
+            BrandMarkView(origin: s.provider, size: 12).padding(.top, 1)
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(title).font(.system(size: 12, weight: .medium)).lineLimit(1).truncationMode(.tail)
+                    Spacer(minLength: 4)
+                    Text("\(Fmt.compact(s.freshTokens)) · \(s.calls == 1 ? "1 call" : "\(s.calls) calls")")
+                        .font(.system(size: 11, design: .monospaced)).fixedSize()
+                }
+                Text([s.project, relativeTime(s.lastActivity)].compactMap { $0 }.joined(separator: " · "))
+                    .font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1)
+            }
+        }
+        .help("\(s.lastModel) · fresh input + output in the last 15 min (cache not counted) · last call \(relativeTime(s.lastActivity))")
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(title), \(Fmt.compact(s.freshTokens)) tokens in \(s.calls) calls, last active \(relativeTime(s.lastActivity))\(recent ? ", active now" : "")")
+    }
+
     private func loadedModelDetail(_ m: LoadedModel) -> String {
         var parts = [m.provider.displayName]
         if m.isGenerating == true { parts.append("generating") }
@@ -1430,70 +1530,138 @@ struct MenuView: View {
         return parts.joined(separator: " · ")
     }
 
+    /// One "Latest calls" row: consecutive calls to the same model in the same session (and with
+    /// the same outcome) collapse into one, newest first.
+    private struct CallGroup: Identifiable {
+        let id: UUID
+        let newest: UsageEvent
+        var count = 1
+        var input = 0
+        var output = 0
+        var cacheRead = 0
+        var cacheCreate = 0
+        var estimated = false
+    }
+
+    /// Walks the events BACKWARDS and stops once `limit` groups are complete: O(rows shown),
+    /// never a filter over the whole (up to 150k) window.
+    private func latestCallGroups(limit: Int) -> [CallGroup] {
+        let ev = store.events
+        var groups: [CallGroup] = []
+        var i = ev.count - 1
+        while i >= 0 {
+            let e = ev[i]; i -= 1
+            if e.shadowed { continue }
+            if var last = groups.last, last.newest.model == e.model, last.newest.sessionId == e.sessionId,
+               last.newest.provider == e.provider, last.newest.status == e.status {
+                last.count += 1
+                last.input += e.inputTokens; last.output += e.outputTokens
+                last.cacheRead += e.cacheReadTokens; last.cacheCreate += e.cacheCreationTokens
+                last.estimated = last.estimated || e.tokenAccuracy == .estimated
+                groups[groups.count - 1] = last
+                continue
+            }
+            if groups.count == limit { break }
+            groups.append(CallGroup(id: e.id, newest: e, count: 1, input: e.inputTokens, output: e.outputTokens,
+                                    cacheRead: e.cacheReadTokens, cacheCreate: e.cacheCreationTokens,
+                                    estimated: e.tokenAccuracy == .estimated))
+        }
+        return groups
+    }
+
+    /// Second line of a call row: the session title (project fallback), plus the operation when known.
+    private func callSubtitle(_ e: UsageEvent) -> String {
+        var parts: [String] = []
+        if e.operation != .unknown { parts.append(operationLabel(e.operation)) }
+        if let sid = e.sessionId { parts.append(store.sessionTitle(for: sid, sample: e)) }
+        else if let project = e.projectName { parts.append(project) }
+        return parts.joined(separator: " · ")
+    }
+
     @ViewBuilder private var callsContent: some View {
         VStack(alignment: .leading, spacing: 4) {
-            let recent = Array(store.events.filter { !$0.shadowed }.suffix(8).reversed())
+            let recent = latestCallGroups(limit: 8)
             if recent.isEmpty { emptyNote("No calls yet") }
-            ForEach(recent) { e in
+            ForEach(recent) { g in
+                let e = g.newest
                 HStack(spacing: 7) {
                     Text(when(e.timestamp))
                         .font(.system(size: 11)).foregroundStyle(.secondary).monospacedDigit()
+                        .frame(width: 58, alignment: .leading)
                     BrandMarkView(origin: e.provider, size: 12)
                     if e.status == .failed {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .font(.system(size: 10)).foregroundStyle(.orange)
                     }
                     VStack(alignment: .leading, spacing: 0) {
-                        Text(e.model).font(.system(size: 12)).lineLimit(1)
-                        if e.operation != .unknown {
-                            Text(operationLabel(e.operation)).font(.system(size: 10)).foregroundStyle(.secondary)
+                        HStack(spacing: 4) {
+                            Text(e.model).font(.system(size: 12)).lineLimit(1)
+                            if g.count > 1 {
+                                Text("× \(g.count)").font(.system(size: 11)).foregroundStyle(.secondary).fixedSize()
+                            }
+                        }
+                        let sub = callSubtitle(e)
+                        if !sub.isEmpty {
+                            Text(sub).font(.system(size: 10)).foregroundStyle(.secondary)
+                                .lineLimit(1).truncationMode(.tail)
                         }
                     }
                     Spacer()
-                    Text(callDetail(e)).font(.system(size: 11)).monospacedDigit()
+                    Text(callDetail(g)).font(.system(size: 11)).monospacedDigit()
                 }
-                .help(callHelp(e))
+                .help(callHelp(g))
                 .accessibilityElement(children: .combine)
-                .accessibilityLabel(callAccessibility(e))
+                .accessibilityLabel(callAccessibility(g))
             }
         }
     }
 
-    private func callDetail(_ e: UsageEvent) -> String {
+    private func callDetail(_ g: CallGroup) -> String {
+        let e = g.newest
         if e.status == .failed {
             return e.httpStatus.map { "failed · \($0)" } ?? "failed"
         }
-        let cache = e.cacheReadTokens > 0 ? " +\(Fmt.compact(e.cacheReadTokens)) cache" : ""
-        let performance = e.tokensPerSecond.map { String(format: " · %.1f t/s", $0) }
+        // A group's rate/duration would be misleading; only a single call shows its own.
+        let performance = g.count > 1 ? "" : (e.tokensPerSecond.map { String(format: " · %.1f t/s", $0) }
             ?? e.durationSeconds.map { String(format: " · %.1fs", $0) }
-            ?? ""
-        if e.tokenAccuracy == .unknown && e.inputTokens == 0 && e.outputTokens == 0 {
+            ?? "")
+        if g.count == 1, e.tokenAccuracy == .unknown && e.inputTokens == 0 && e.outputTokens == 0 {
             return "tokens unavailable\(performance)"
         }
-        return "↑ \(Fmt.compact(e.inputTokens))\(cache)  ↓ \(accuracyPrefix(e.tokenAccuracy))\(Fmt.compact(e.outputTokens))\(performance)"
+        let prefix = g.estimated ? "~" : ""
+        return "↑\(Fmt.compact(g.input)) ↓\(prefix)\(Fmt.compact(g.output))\(performance)"
     }
 
-    private func callAccessibility(_ e: UsageEvent) -> String {
+    private func callAccessibility(_ g: CallGroup) -> String {
+        let e = g.newest
         let head = "\(e.provider.displayName) \(e.model) at \(Fmt.time.string(from: e.timestamp))"
+            + (g.count > 1 ? ", \(g.count) consecutive calls" : "")
         if e.status == .failed { return "\(head), failed" + (e.httpStatus.map { " with status \($0)" } ?? "") }
-        if e.tokenAccuracy == .unknown && e.inputTokens == 0 && e.outputTokens == 0 {
+        if g.count == 1, e.tokenAccuracy == .unknown && e.inputTokens == 0 && e.outputTokens == 0 {
             return "\(head), token counts unavailable"
         }
-        return "\(head), \(Fmt.compact(e.inputTokens)) input tokens, "
-            + "\(accuracyPrefix(e.tokenAccuracy).isEmpty ? "" : "about ")\(Fmt.compact(e.outputTokens)) output tokens"
+        return "\(head), \(Fmt.compact(g.input)) input tokens, "
+            + "\(g.estimated ? "about " : "")\(Fmt.compact(g.output)) output tokens"
     }
 
-    private func callHelp(_ e: UsageEvent) -> String {
+    private func callHelp(_ g: CallGroup) -> String {
+        let e = g.newest
         var parts = [e.provider.displayName, operationLabel(e.operation), e.status.rawValue]
+        if g.count > 1 { parts.append("\(g.count) consecutive calls, newest shown") }
         if e.tokenAccuracy == .unknown {
             parts.append(e.inputTokens == 0 && e.outputTokens == 0
                          ? "token counts unavailable" : "token accuracy unknown")
         } else {
-            parts.append(e.tokenAccuracy == .estimated ? "estimated tokens" : "\(e.tokenAccuracy.rawValue) tokens")
+            parts.append(g.estimated || e.tokenAccuracy == .estimated ? "estimated tokens" : "\(e.tokenAccuracy.rawValue) tokens")
         }
-        if let duration = e.durationSeconds { parts.append(String(format: "%.2fs duration", duration)) }
-        if let ttft = e.timeToFirstTokenSeconds { parts.append(String(format: "%.2fs TTFT", ttft)) }
-        if let tps = e.tokensPerSecond { parts.append(String(format: "%.1f tokens/s", tps)) }
+        if g.cacheRead > 0 || g.cacheCreate > 0 {
+            parts.append("cache: \(Fmt.compact(g.cacheRead)) read, \(Fmt.compact(g.cacheCreate)) written")
+        }
+        if g.count == 1 {
+            if let duration = e.durationSeconds { parts.append(String(format: "%.2fs duration", duration)) }
+            if let ttft = e.timeToFirstTokenSeconds { parts.append(String(format: "%.2fs TTFT", ttft)) }
+            if let tps = e.tokensPerSecond { parts.append(String(format: "%.1f tokens/s", tps)) }
+        }
         if let category = e.errorCategory { parts.append(category) }
         return parts.joined(separator: " · ")
     }
