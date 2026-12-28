@@ -49,6 +49,7 @@ enum Snapshot {
             // image viewers. A deterministic test backdrop matches the scheme.
             .background(dark ? Color.black : Color.white)
         var flattened: CGImage?
+        let renderStart = Date()
         for _ in 0..<12 {
             let renderer = ImageRenderer(content: view)
             renderer.scale = 2
@@ -69,6 +70,9 @@ enum Snapshot {
                 break
             }
             RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+        }
+        if env["SNAPSHOT_TIMING"] == "1" {
+            print(String(format: "snapshot: view render %.0f ms", Date().timeIntervalSince(renderStart) * 1000))
         }
         guard let flattened,
               let png = NSBitmapImageRep(cgImage: flattened)
