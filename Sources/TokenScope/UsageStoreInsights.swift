@@ -49,6 +49,9 @@ struct ActiveSession: Equatable, Identifiable {
     let lastModel: String
     /// Human title when known (`UsageStore.sessionNames`); nil otherwise (the UI owns fallbacks).
     let name: String?
+    /// Display title, same fallback rule as the sessions list (`UsageStore.sessionTitle`); the
+    /// "<project> · HH:mm" fallback uses the session's first event inside the queried span.
+    var title = ""
     var freshTokens = 0         // input + output across the matching events
     var calls = 0
     var lastActivity: Date
@@ -184,9 +187,11 @@ extension UsageStore {
         let ev = events
         let lo = EventRange.firstIndex(in: ev, timestamp: { $0.timestamp }, atOrAfter: cutoff)
         var by: [String: ActiveSession] = [:]
+        var firsts: [String: UsageEvent] = [:]
         for e in ev[lo...] where !e.shadowed {
             guard let sid = e.sessionId else { continue }
             let key = "\(e.provider.rawValue):\(sid)"
+            if firsts[key] == nil { firsts[key] = e }
             var s = by[key] ?? ActiveSession(sessionId: sid, provider: e.provider, project: e.projectName,
                                              branch: e.gitBranch, lastModel: e.model,
                                              name: sessionNames[sid], lastActivity: e.timestamp)
@@ -200,7 +205,11 @@ extension UsageStore {
             }
             by[key] = s
         }
-        return by.values.sorted { ($0.lastActivity, $0.id) > ($1.lastActivity, $1.id) }
+        return by.map { key, s -> ActiveSession in
+            var s = s
+            if let first = firsts[key] { s.title = sessionTitle(for: s.sessionId, sample: first) }
+            return s
+        }.sorted { ($0.lastActivity, $0.id) > ($1.lastActivity, $1.id) }
     }
 
     // MARK: advisor

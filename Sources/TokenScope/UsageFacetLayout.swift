@@ -35,18 +35,20 @@ enum UsageFacetLayout {
     /// `moneyLines`: 0 none, 1 one line (dollars + comparison share it), 2 stacked.
     /// `sessionsAvailable`: sessions in the period; `showSessions` false when the user hid them.
     static func plan(providerCount: Int, moneyLines: Int, sessionsAvailable: Int,
-                     showSessions: Bool) -> Plan {
+                     showSessions: Bool, showChart: Bool = true) -> Plan {
         let money: CGFloat = moneyLines == 0 ? 0 : moneyLines == 1 ? moneyOneLine : moneyTwoLines
-        let fixed = selector + headline + money + providerBlock(providerCount) + chartLabels + chips
+        let fixed = selector + headline + money + providerBlock(providerCount)
+            + (showChart ? chartLabels : 0) + chips
         let free = facetHeight - fixed
+        let floor = showChart ? minPlot : 0
         guard showSessions, sessionsAvailable > 0 else {
             return Plan(plotHeight: min(maxPlot, max(minPlot, free)), sessionRows: 0, showSessionsLink: false)
         }
         // Reserve the chart floor and the link; fill rows with what remains.
-        let roomForRows = free - minPlot - sessionsLink
+        let roomForRows = free - floor - sessionsLink
         let rows = roomForRows <= 0 ? 0
             : min(maxSessionRows, sessionsAvailable, Int((roomForRows / sessionRow).rounded(.down)))
-        let link = free - minPlot >= sessionsLink
+        let link = free - floor >= sessionsLink
         let used = CGFloat(rows) * sessionRow + (link ? sessionsLink : 0)
         return Plan(plotHeight: min(maxPlot, max(minPlot, free - used)), sessionRows: rows, showSessionsLink: link)
     }

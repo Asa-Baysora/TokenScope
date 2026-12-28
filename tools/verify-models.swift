@@ -358,6 +358,77 @@ struct ModelChecks {
             try expect(jitter.samples.count == 2, "resetsAt jitter under a minute is not a reset")
         }
 
+
+        // Rail pace text: local time, "~" same-day, weekday form beyond today, amber only when the
+        // projection lands before the reset, nothing when stale or without a projection.
+        func pace(_ secs: Double, before: Bool?) -> LimitPace {
+            LimitPace(slopePerHour: 10, projectedFullAt: now.addingTimeInterval(secs), reachesBeforeReset: before)
+        }
+        let soon = LimitRailPresentation.paceText(pace(3 * 3600, before: true), stale: false, now: now, calendar: utc)
+        let later = LimitRailPresentation.paceText(pace(36 * 3600, before: false), stale: false, now: now, calendar: utc)
+        let unknownReset = LimitRailPresentation.paceText(pace(3600, before: nil), stale: false, now: now, calendar: utc)
+        try expect(soon?.text == "→100% ~15:00" && soon?.warn == true,
+                   "pace text: same day shows ~HH:mm, amber when it binds before reset")
+        try expect(later?.text == "→100% Sat 00:00" && later?.warn == false,
+                   "pace text: another day shows weekday + time, informational when after reset")
+        try expect(unknownReset?.warn == false, "pace text: unknown reset is never amber")
+        try expect(LimitRailPresentation.paceText(nil, stale: false, now: now, calendar: utc) == nil
+                   && LimitRailPresentation.paceText(pace(3600, before: true), stale: true, now: now, calendar: utc) == nil,
+                   "pace text: nothing without a pace or on a stale reading")
+        try expect(LimitRailPresentation.paceText(pace(-60, before: true), stale: false, now: now, calendar: utc)?.text == "→100% now",
+                   "pace text: already at the limit reads \"now\"")
+        try expect((soon?.text.count ?? 99) <= 12 && (later?.text.count ?? 99) <= 15,
+                   "pace text stays short enough for a four-cell rail")
+
+        // One-definition helpers.
+        try expect(Fmt.usd(0.004) == "<$0.01" && Fmt.usd(12.345) == "$12.35" && Fmt.usd(99.99) == "$99.99"
+                   && Fmt.usd(412.4) == "$412" && Fmt.usd(1637.2) == "$1,637",
+                   "Fmt.usd: cents under $100, grouped whole dollars above")
+        try expect(Fmt.share(41, of: 100) == "41%" && Fmt.share(1, of: 1000) == "<1%"
+                   && Fmt.share(0, of: 10) == "0%" && Fmt.share(5, of: 0) == "",
+                   "Fmt.share: whole percent, <1% sliver, empty without a whole")
+
+        // Usage facet height budget: never over the 304 pt facet when the chart floor allows it,
+        // sessions yield before the chart floor, and the plot never leaves 44...85.
+        for providers in 1...4 {
+            for lines in 0...2 {
+                for avail in [0, 1, 2, 3, 9] {
+                    let p = UsageFacetLayout.plan(providerCount: providers, moneyLines: lines,
+                                                  sessionsAvailable: avail, showSessions: true)
+                    let money: CGFloat = lines == 0 ? 0 : lines == 1 ? UsageFacetLayout.moneyOneLine : UsageFacetLayout.moneyTwoLines
+                    let used = UsageFacetLayout.selector + UsageFacetLayout.headline + money
+                        + UsageFacetLayout.providerBlock(providers) + UsageFacetLayout.chartLabels + UsageFacetLayout.chips
+                        + p.plotHeight + CGFloat(p.sessionRows) * UsageFacetLayout.sessionRow
+                        + (p.showSessionsLink ? UsageFacetLayout.sessionsLink : 0)
+                    try expect(p.plotHeight >= UsageFacetLayout.minPlot && p.plotHeight <= UsageFacetLayout.maxPlot
+                               && p.sessionRows <= min(avail, UsageFacetLayout.maxSessionRows),
+                               "facet plan bounds (providers \(providers), lines \(lines), sessions \(avail))")
+                    // The chart floor is the only thing allowed to overflow (4 providers, as before this work).
+                    if p.plotHeight > UsageFacetLayout.minPlot {
+                        try expect(used <= UsageFacetLayout.facetHeight + 0.001,
+                                   "facet plan fits 304 pt (providers \(providers), lines \(lines), sessions \(avail))")
+                    }
+                    if p.sessionRows > 0 {
+                        try expect(p.showSessionsLink && used <= UsageFacetLayout.facetHeight + 0.001,
+                                   "session rows only appear with their link and inside the budget")
+                    }
+                }
+            }
+        }
+        let roomy = UsageFacetLayout.plan(providerCount: 1, moneyLines: 0, sessionsAvailable: 5, showSessions: true)
+        try expect(roomy.sessionRows == 2 && roomy.showSessionsLink,
+                   "with a chart, two sessions fit at best (one provider, no dollar line)")
+        let noChart = UsageFacetLayout.plan(providerCount: 1, moneyLines: 1, sessionsAvailable: 5, showSessions: true, showChart: false)
+        try expect(noChart.sessionRows == 3 && noChart.showSessionsLink,
+                   "three sessions fit when the chart is hidden")
+        try expect(UsageFacetLayout.plan(providerCount: 1, moneyLines: 1, sessionsAvailable: 5, showSessions: false).sessionRows == 0,
+                   "hidden sessions section reserves no space")
+        try expect(UsageFacetLayout.moneyLines(dollarChars: 0, compareChars: 0) == 0
+                   && UsageFacetLayout.moneyLines(dollarChars: 21, compareChars: 0) == 1
+                   && UsageFacetLayout.moneyLines(dollarChars: 21, compareChars: 24) == 1
+                   && UsageFacetLayout.moneyLines(dollarChars: 43, compareChars: 24) == 2,
+                   "dollar and comparison lines share a row only when they fit")
+
         print("model checks passed")
     }
 

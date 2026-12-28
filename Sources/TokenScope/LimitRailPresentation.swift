@@ -38,6 +38,9 @@ struct LimitRailReading: Identifiable, Equatable {
     var stale = false
     /// Short human reason for tooltips ("Session expired…"); nil when unknown.
     var staleNote: String? = nil
+    /// Burn-rate projection (Claude windows only, from `LimitsManager.pace(for:)`); nil = no
+    /// honest projection. Ignored while `stale`.
+    var pace: LimitPace? = nil
 
     var severity: LimitSeverity { LimitSeverity(utilization: utilization) }
     var fraction: Double { min(max(utilization / 100, 0), 1) }
@@ -81,6 +84,24 @@ enum LimitRailPresentation {
         f.timeZone = calendar.timeZone
         f.dateFormat = "EEE HH:mm"
         return "resets " + f.string(from: date)
+    }
+
+    /// "→100% ~15:40" under a rail cell (local time; weekday + time when not today). nil when
+    /// there is no pace or the reading is stale. `warn` = the projection lands before the reset,
+    /// i.e. the limit would actually bind (the view colors it amber); otherwise it is informational.
+    static func paceText(_ pace: LimitPace?, stale: Bool, now: Date = Date(),
+                         calendar: Calendar = .current) -> (text: String, warn: Bool)? {
+        guard !stale, let pace else { return nil }
+        let warn = pace.reachesBeforeReset == true
+        if pace.projectedFullAt <= now { return ("→100% now", warn) }
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.calendar = calendar
+        f.timeZone = calendar.timeZone
+        // Another day: weekday + time, without the "~" (a four-cell rail has ~85 pt per line).
+        let sameDay = calendar.isDate(pace.projectedFullAt, inSameDayAs: now)
+        f.dateFormat = sameDay ? "HH:mm" : "EEE HH:mm"
+        return ("→100% " + (sameDay ? "~" : "") + f.string(from: pace.projectedFullAt), warn)
     }
 
     /// Ties intentionally keep the first display-ordered cell stable.
