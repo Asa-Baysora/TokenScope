@@ -16,8 +16,9 @@ enum Snapshot {
         if let c = env["SNAPSHOT_INCLUDE_CACHE"] { UserDefaults.standard.set(c == "1", forKey: "ChartIncludeCache") }
         if let t = env["SNAPSHOT_TAB"] { UserDefaults.standard.set(t, forKey: "ActiveTab") }
         // Drill-in views / settings panels (seeded into MenuView's @State):
-        //   SNAPSHOT_DETAIL=providers|sessions  SNAPSHOT_PANEL=connections|menuBar|colors|chart|notifications
+        //   SNAPSHOT_DETAIL=providers|sessions|projects  SNAPSHOT_SCROLL=<pt> (shift the inline facet up)  SNAPSHOT_PANEL=connections|menuBar|colors|chart|notifications
         MenuView.SnapshotSeed.usageDetail = env["SNAPSHOT_DETAIL"].flatMap(MenuView.UsageDetail.init(rawValue:))
+        MenuView.SnapshotSeed.scrollOffset = CGFloat(Double(env["SNAPSHOT_SCROLL"] ?? "") ?? 0)
         MenuView.SnapshotSeed.settingsPanel = env["SNAPSHOT_PANEL"].flatMap(MenuView.SettingsPanel.init(rawValue:))
         // Custom provider colors so snapshots can verify the palette drives the
         // heatmap/bars/marks (the bare binary otherwise renders defaults).

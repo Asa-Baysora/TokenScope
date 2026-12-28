@@ -124,6 +124,8 @@ struct MenuView: View {
     enum SnapshotSeed {
         nonisolated(unsafe) static var usageDetail: UsageDetail?
         nonisolated(unsafe) static var settingsPanel: SettingsPanel?
+        /// SNAPSHOT_SCROLL=<pt>: shifts the clipped inline facet up, to inspect content below the fold.
+        nonisolated(unsafe) static var scrollOffset: CGFloat = 0
     }
 
     enum SettingsPanel: String {
@@ -193,6 +195,7 @@ struct MenuView: View {
     @ViewBuilder private var redesignedFacetBody: some View {
         if snapshotInline {
             redesignedTabContent
+                .offset(y: -SnapshotSeed.scrollOffset)
                 .frame(maxWidth: .infinity, minHeight: Self.facetHeight,
                        maxHeight: Self.facetHeight, alignment: .top)
                 .clipped()
@@ -1869,7 +1872,68 @@ struct MenuView: View {
         }
     }
 
-    @ViewBuilder private var claudeDelegationSection: some View { EmptyView() }
+    /// Claude Code only: main thread vs subagents, the advisor, and the same-tokens counterfactual.
+    /// Shown only when it says something (subagents or advisor consults exist).
+    @ViewBuilder private var claudeDelegationSection: some View {
+        let d = store.delegation(in: period)
+        let adv = store.advisorTotals(in: period)
+        if d.subagent.calls > 0 || adv.consults > 0 {
+            let total = tokens(d.main) + tokens(d.subagent)
+            VStack(alignment: .leading, spacing: 4) {
+                delegationRow("Main thread", d.main, total: total,
+                              help: "Calls made by the session you are talking to (includes advisor consults).")
+                if d.subagent.calls > 0 {
+                    delegationRow("Subagents", d.subagent, total: total,
+                                  help: "Calls made by subagents (Task tool, background agents).")
+                }
+                if adv.consults > 0 {
+                    VStack(alignment: .leading, spacing: 0) {
+                        HStack(spacing: 6) {
+                            Text("Advisor").font(.system(size: 11)).foregroundStyle(.secondary)
+                            Spacer(minLength: 4)
+                            Text(adv.consults == 1 ? "1 consult" : "\(adv.consults.formatted()) consults")
+                                .font(.system(size: 11, design: .monospaced))
+                        }
+                        Text(advisorDetail(adv))
+                            .font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                    .help("Advisor consults are a stronger model's side calls; their tokens are already counted in Main thread. The prompt is sent fresh each time, not from cache.")
+                }
+                if showDollars, d.subagent.calls > 0, d.subagent.unpricedCalls == 0,
+                   d.subagent.costUSD > 0, let main = d.mainModel,
+                   let counterfactual = d.estimatedSubagentCostAtMainModelRates {
+                    Text("Subagent tokens at \(main) rates: ≈\u{00A0}\(Fmt.usd(counterfactual)) (estimate) vs ≈\u{00A0}\(Fmt.usd(d.subagent.costUSD)) actual")
+                        .font(.system(size: 10)).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .help("Same tokens, same cache split, priced at the main-thread model's API list rates (as of \(Pricing.asOf)). A what-if estimate, not a measured saving.")
+                }
+            }
+            .padding(.leading, 17).padding(.vertical, 4)
+        }
+    }
+
+    private func delegationRow(_ name: String, _ u: UsageBreakdown, total: Int, help: String) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 6) {
+                Text(name).font(.system(size: 11)).foregroundStyle(.secondary)
+                Spacer(minLength: 4)
+                Text(Fmt.compact(tokens(u))).font(.system(size: 11, weight: .medium, design: .monospaced)).fixedSize()
+                Text(Fmt.share(tokens(u), of: total))
+                    .font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary)
+                    .frame(width: 34, alignment: .trailing)
+            }
+            Text([calls(u.calls), dollarText(u)].compactMap { $0 }.joined(separator: " · "))
+                .font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1)
+        }
+        .help(help)
+    }
+
+    private func advisorDetail(_ a: AdvisorSummary) -> String {
+        var parts: [String] = []
+        if let d = dollarText(a.usage) { parts.append(d) }
+        if let avg = a.averageContextTokens { parts.append("avg context \(Fmt.compact(Int(avg.rounded()))) · uncached") }
+        return parts.joined(separator: " · ")
+    }
 
     private func providerBlock(_ p: UsageOrigin) -> some View {
         let rows = modelRows(p)
