@@ -381,31 +381,39 @@ struct MenuView: View {
         var readings: [LimitRailReading] = []
         let now = Date()
         func add(_ window: LimitWindow?, provider: LimitRailProvider,
-                 period: LimitRailPeriod, fallback: String, error: String?) {
+                 period: LimitRailPeriod, fallback: String, error: String?, fault: LimitSourceFault?) {
             guard let window else { return }
             let owner = provider == .codex ? "Codex" : "Claude"
             let duration = window.period?.trimmingCharacters(in: .whitespacesAndNewlines)
             let displayDuration = (duration?.isEmpty == false ? duration : nil) ?? fallback
-            let stale = LimitRailPresentation.isStale(
-                resetsAt: window.resetsAt, sourceHasError: error != nil, now: now)
+            let cause = LimitRailPresentation.staleCause(resetsAt: window.resetsAt, fault: fault, now: now)
             readings.append(LimitRailReading(
                 id: "\(provider.rawValue):\(window.id)", provider: provider, period: period,
                 label: "\(owner) \(displayDuration)",
                 utilization: window.utilization, resetsAt: window.resetsAt,
-                stale: stale, staleNote: stale ? (error ?? "Reset time has passed") : nil,
+                staleCause: cause, staleNote: cause.map { Self.staleNote($0, error: error) },
                 pace: provider == .claude ? limits.pace(for: window.id) : nil))
         }
 
         let codexError = codexUsesCookie ? chatGPTLimits.errorMessage : nil
+        let codexFault = codexUsesCookie ? chatGPTLimits.fault : nil
         add(codexWindows.first { $0.id == "codex-primary" }, provider: .codex,
-            period: .primary, fallback: "5h", error: codexError)
+            period: .primary, fallback: "5h", error: codexError, fault: codexFault)
         add(codexWindows.first { $0.id == "codex-secondary" }, provider: .codex,
-            period: .secondary, fallback: "7d", error: codexError)
+            period: .secondary, fallback: "7d", error: codexError, fault: codexFault)
         add(limits.windows.first { $0.id == "five_hour" }, provider: .claude,
-            period: .primary, fallback: "5h", error: limits.errorMessage)
+            period: .primary, fallback: "5h", error: limits.errorMessage, fault: limits.fault)
         add(limits.windows.first { $0.id == "seven_day" }, provider: .claude,
-            period: .secondary, fallback: "7d", error: limits.errorMessage)
+            period: .secondary, fallback: "7d", error: limits.errorMessage, fault: limits.fault)
         return LimitRailPresentation.ordered(readings)
+    }
+
+    private static func staleNote(_ cause: LimitStaleCause, error: String?) -> String {
+        switch cause {
+        case .authentication: return error ?? "Signed out"
+        case .resetPassed: return "The window's reset time has passed and no newer reading has arrived yet"
+        case .updateFailed: return error ?? "The last updates failed"
+        }
     }
 
     private func openConnectionSettings() {
@@ -448,8 +456,8 @@ struct MenuView: View {
     }
 
     @ViewBuilder private func limitRailCell(_ reading: LimitRailReading, nearest: Bool) -> some View {
-        if reading.stale {
-            Button { openConnectionSettings() } label: {
+        if let cause = reading.staleCause {
+            Button { if cause.opensConnections { openConnectionSettings() } } label: {
                 limitRailCellBody(reading, nearest: false)
             }
             .buttonStyle(.plain)
@@ -463,9 +471,8 @@ struct MenuView: View {
         let fill = LimitColors.fill(reading.severity)
         let textColor: Color = reading.stale ? .secondary : LimitColors.text(reading.severity, dark: dark)
         let pct = "\(Int(reading.utilization.rounded()))%"
-        let resetLine = reading.stale
-            ? "stale · reconnect"
-            : LimitRailPresentation.resetText(reading.resetsAt)
+        let resetLine = reading.staleCause?.railLine
+            ?? LimitRailPresentation.resetText(reading.resetsAt)
         let pace = LimitRailPresentation.paceText(reading.pace, stale: reading.stale)
         return VStack(alignment: .leading, spacing: 0) {
             Text(reading.label)
@@ -488,12 +495,13 @@ struct MenuView: View {
                 .font(.system(size: 10))
                 .foregroundStyle(.secondary)
                 .padding(.top, 5)
-                .lineLimit(1)
+                .lineLimit(reading.stale ? 2 : 1)
+                .fixedSize(horizontal: false, vertical: reading.stale)
             if let pace {
-                // Amber only when the projection lands before the reset (the limit would bind).
-                Text(pace.text)
-                    .font(.system(size: 10, weight: pace.warn ? .semibold : .regular))
-                    .foregroundStyle(pace.warn ? LimitColors.text(.warning, dark: dark) : Color.secondary)
+                // Shown only when the projection lands before the reset (the limit would bind).
+                Text(pace)
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(LimitColors.text(.warning, dark: dark))
                     .lineLimit(1)
             }
         }
@@ -504,24 +512,28 @@ struct MenuView: View {
         .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous)
             .stroke(nearest ? fill : Color.primary.opacity(0.06), lineWidth: nearest ? 1.5 : 1))
         .opacity(reading.stale ? 0.45 : 1)
-        .help(reading.stale
-              ? "\(reading.label): last seen \(pct) used. \(reading.staleNote ?? "Data is stale"). Click to open Settings → Connections."
+        .help(reading.staleCause != nil
+              ? "\(reading.label): last seen \(pct) used. \(reading.staleNote ?? "Data is stale")."
+                + (reading.staleCause?.opensConnections == true ? " Click to open Settings → Connections." : "")
               : "\(reading.label): \(pct) used\(nearest ? ", nearest limit" : "")"
                 + (pace.map { p in
-                    ". At the recent burn rate (last hour) it reaches 100% \(p.text.dropFirst(6).drop(while: { $0 == "~" }))"
-                    + (p.warn ? ", before the window resets." : ", after the window resets.")
+                    ". At the recent burn rate (last hour) it reaches 100% \(p.dropFirst(6).drop(while: { $0 == "~" })), before the window resets."
                 } ?? ""))
         .accessibilityElement(children: .combine)
         .accessibilityLabel(limitAccessibilityLabel(reading, pct: pct, nearest: nearest))
     }
 
     private func limitAccessibilityLabel(_ r: LimitRailReading, pct: String, nearest: Bool) -> String {
-        if r.stale {
-            return "\(r.label) limit, last seen \(pct) used, stale. Reconnect in Settings."
+        if let cause = r.staleCause {
+            switch cause {
+            case .authentication: return "\(r.label) limit, last seen \(pct) used, stale. Reconnect in Settings."
+            case .resetPassed: return "\(r.label) limit, last seen \(pct) used. Reset time passed, awaiting an update."
+            case .updateFailed: return "\(r.label) limit, last seen \(pct) used. The last update failed."
+            }
         }
         let reset = LimitRailPresentation.resetText(r.resetsAt)
         let pace = LimitRailPresentation.paceText(r.pace, stale: false).map {
-            ", projected \($0.text.replacingOccurrences(of: "→", with: "to reach "))\($0.warn ? ", before reset" : "")"
+            ", projected \($0.replacingOccurrences(of: "→", with: "to reach ")), before reset"
         } ?? ""
         return "\(r.label) limit, \(pct) used, \(reset)\(pace)\(nearest ? ", nearest limit" : "")"
     }

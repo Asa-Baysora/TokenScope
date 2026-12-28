@@ -136,16 +136,30 @@ struct ModelChecks {
         var utc = Calendar(identifier: .gregorian)
         utc.timeZone = TimeZone(identifier: "UTC")!
         let now = Date(timeIntervalSince1970: 1_798_113_600)   // Thu 2026-12-24 12:00 UTC
-        try expect(!LimitRailPresentation.isStale(resetsAt: now.addingTimeInterval(60), sourceHasError: false, now: now)
-                   && !LimitRailPresentation.isStale(resetsAt: nil, sourceHasError: false, now: now)
-                   && LimitRailPresentation.isStale(resetsAt: now.addingTimeInterval(60), sourceHasError: true, now: now)
-                   && LimitRailPresentation.isStale(resetsAt: now.addingTimeInterval(-1), sourceHasError: false, now: now)
-                   && LimitRailPresentation.isStale(resetsAt: now, sourceHasError: false, now: now),
-                   "stale = source error or reset time in the past")
+        let future = now.addingTimeInterval(60), past = now.addingTimeInterval(-1)
+        try expect(LimitRailPresentation.staleCause(resetsAt: future, fault: nil, now: now) == nil
+                   && LimitRailPresentation.staleCause(resetsAt: nil, fault: nil, now: now) == nil,
+                   "stale: a live source with a future (or unknown) reset is not stale")
+        try expect(LimitRailPresentation.staleCause(resetsAt: future, fault: .authentication, now: now) == .authentication
+                   && LimitRailPresentation.staleCause(resetsAt: past, fault: .authentication, now: now) == .authentication,
+                   "stale (a): an authentication fault is always \"reconnect\"")
+        try expect(LimitRailPresentation.staleCause(resetsAt: past, fault: nil, now: now) == .resetPassed
+                   && LimitRailPresentation.staleCause(resetsAt: now, fault: nil, now: now) == .resetPassed
+                   && LimitRailPresentation.staleCause(resetsAt: past, fault: .failing(backedOff: false), now: now) == .resetPassed,
+                   "stale (b): reset passed with no newer reading, no reconnect prompt (local sources have no fault)")
+        try expect(LimitRailPresentation.staleCause(resetsAt: future, fault: .failing(backedOff: false), now: now) == nil
+                   && LimitRailPresentation.staleCause(resetsAt: nil, fault: .failing(backedOff: false), now: now) == nil,
+                   "stale (c): one transient failure does not gray the rail")
+        try expect(LimitRailPresentation.staleCause(resetsAt: future, fault: .failing(backedOff: true), now: now) == .updateFailed,
+                   "stale (c): backed-off transient failures read \"last update failed\"")
+        try expect(LimitStaleCause.authentication.railLine == "stale · reconnect" && LimitStaleCause.authentication.opensConnections
+                   && LimitStaleCause.resetPassed.railLine == "reset passed · awaiting update" && !LimitStaleCause.resetPassed.opensConnections
+                   && LimitStaleCause.updateFailed.railLine == "last update failed" && LimitStaleCause.updateFailed.opensConnections,
+                   "stale wording and tap behavior per cause")
         var staleRail = rail
-        staleRail[2].stale = true   // claude-primary was the nearest
+        staleRail[2].staleCause = .authentication   // claude-primary was the nearest
         try expect(LimitRailPresentation.nearestID(in: staleRail) == "claude-secondary"
-                   && LimitRailPresentation.nearestID(in: staleRail.map { var r = $0; r.stale = true; return r }) == nil,
+                   && LimitRailPresentation.nearestID(in: staleRail.map { var r = $0; r.staleCause = .resetPassed; return r }) == nil,
                    "stale readings never count as nearest")
         func reset(_ secs: Double?) -> String {
             LimitRailPresentation.resetText(secs.map { now.addingTimeInterval($0) }, now: now, calendar: utc)
@@ -359,25 +373,26 @@ struct ModelChecks {
         }
 
 
-        // Rail pace text: local time, "~" same-day, weekday form beyond today, amber only when the
-        // projection lands before the reset, nothing when stale or without a projection.
+        // Rail pace text: local time, "~" same-day, weekday form beyond today, a date beyond 6 days;
+        // shown ONLY when the projection lands before the reset; nothing when stale or without one.
         func pace(_ secs: Double, before: Bool?) -> LimitPace {
             LimitPace(slopePerHour: 10, projectedFullAt: now.addingTimeInterval(secs), reachesBeforeReset: before)
         }
         let soon = LimitRailPresentation.paceText(pace(3 * 3600, before: true), stale: false, now: now, calendar: utc)
-        let later = LimitRailPresentation.paceText(pace(36 * 3600, before: false), stale: false, now: now, calendar: utc)
-        let unknownReset = LimitRailPresentation.paceText(pace(3600, before: nil), stale: false, now: now, calendar: utc)
-        try expect(soon?.text == "→100% ~15:00" && soon?.warn == true,
-                   "pace text: same day shows ~HH:mm, amber when it binds before reset")
-        try expect(later?.text == "→100% Sat 00:00" && later?.warn == false,
-                   "pace text: another day shows weekday + time, informational when after reset")
-        try expect(unknownReset?.warn == false, "pace text: unknown reset is never amber")
+        let tomorrow = LimitRailPresentation.paceText(pace(36 * 3600, before: true), stale: false, now: now, calendar: utc)
+        let farOff = LimitRailPresentation.paceText(pace(6.5 * 86400, before: true), stale: false, now: now, calendar: utc)
+        try expect(soon == "→100% ~15:00", "pace text: same day shows ~HH:mm (\(soon ?? "nil"))")
+        try expect(tomorrow == "→100% Sat 00:00", "pace text: another day shows weekday + time (\(tomorrow ?? "nil"))")
+        try expect(farOff == "→100% 31 Dec", "pace text: beyond 6 days shows the date, not an ambiguous weekday (\(farOff ?? "nil"))")
+        try expect(LimitRailPresentation.paceText(pace(36 * 3600, before: false), stale: false, now: now, calendar: utc) == nil
+                   && LimitRailPresentation.paceText(pace(3600, before: nil), stale: false, now: now, calendar: utc) == nil,
+                   "pace text: nothing when the projection lands after the reset or the reset is unknown")
         try expect(LimitRailPresentation.paceText(nil, stale: false, now: now, calendar: utc) == nil
                    && LimitRailPresentation.paceText(pace(3600, before: true), stale: true, now: now, calendar: utc) == nil,
                    "pace text: nothing without a pace or on a stale reading")
-        try expect(LimitRailPresentation.paceText(pace(-60, before: true), stale: false, now: now, calendar: utc)?.text == "→100% now",
+        try expect(LimitRailPresentation.paceText(pace(-60, before: true), stale: false, now: now, calendar: utc) == "→100% now",
                    "pace text: already at the limit reads \"now\"")
-        try expect((soon?.text.count ?? 99) <= 12 && (later?.text.count ?? 99) <= 15,
+        try expect((soon?.count ?? 99) <= 12 && (tomorrow?.count ?? 99) <= 15 && (farOff?.count ?? 99) <= 15,
                    "pace text stays short enough for a four-cell rail")
 
         // One-definition helpers.

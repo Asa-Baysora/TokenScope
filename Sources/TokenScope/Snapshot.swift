@@ -116,7 +116,7 @@ enum Snapshot {
         let reset = Date().addingTimeInterval(2 * 3600)
         let weekly = Date().addingTimeInterval(3 * 86400 + 21 * 3600)
         // SNAPSHOT_PACE=1: Claude 5h projects to bind before its reset (amber); Claude 7d projects
-        // past its reset (informational). Codex never has a pace.
+        // past its reset (no line at all). Codex never has a pace.
         let now = Date()
         let pace5h: LimitPace? = pace
             ? LimitPace(slopePerHour: 22, projectedFullAt: now.addingTimeInterval(50 * 60), reachesBeforeReset: true) : nil
@@ -139,19 +139,21 @@ enum Snapshot {
         case "one": return [all[3]]
         case "none": return []
         case "stale":
-            // Claude lost its session (source error); Codex 5h passed its reset time.
+            // The three stale causes: Codex 5h passed its reset time (local source, nothing to reconnect),
+            // Claude 5h lost its session (authentication), Claude 7d's last updates failed (backoff).
             var rows = all
             rows[0] = LimitRailReading(id: "codex-primary", provider: .codex, period: .primary,
                                        label: "Codex 5h", utilization: 78,
                                        resetsAt: Date().addingTimeInterval(-600),
-                                       stale: true, staleNote: "Reset time has passed")
+                                       staleCause: .resetPassed,
+                                       staleNote: "The window's reset time has passed and no newer reading has arrived yet")
             rows[2] = LimitRailReading(id: "claude-primary", provider: .claude, period: .primary,
                                        label: "Claude 5h", utilization: 34, resetsAt: reset,
-                                       stale: true, staleNote: "Session expired (401)")
+                                       staleCause: .authentication, staleNote: "Cookie rejected (expired?) — re-copy it")
             rows[3] = LimitRailReading(id: "claude-secondary", provider: .claude, period: .secondary,
                                        label: "Claude 7d", utilization: 91,
                                        resetsAt: Date().addingTimeInterval(3 * 86400 + 21 * 3600),
-                                       stale: true, staleNote: "Session expired (401)")
+                                       staleCause: .updateFailed, staleNote: "Network error: The request timed out. (retrying every 2 min)")
             return rows
         default: return nil
         }

@@ -10,6 +10,9 @@ final class ChatGPTLimitsManager: ObservableObject {
     @Published private(set) var connected = false
     @Published private(set) var lastUpdated: Date?
     @Published var errorMessage: String?
+    /// Why the source is failing (nil = healthy). Published only on change; drives the rail's
+    /// stale wording (`LimitRailPresentation.staleCause`).
+    @Published private(set) var fault: LimitSourceFault?
 
     private var cookie = ""
     // 60 s base; this endpoint has been failing for weeks, so after 3 consecutive
@@ -43,8 +46,11 @@ final class ChatGPTLimitsManager: ObservableObject {
     /// Publish-on-change error plumbing (see LimitsManager.fail): assign only when
     /// the text differs, log on transition/new message, and show the backoff state
     /// in the message the gauge card/tooltip already displays.
-    private func fail(_ message: String) {
+    private func fail(_ message: String, authentication: Bool = false) {
         let first = scheduler.failed()
+        let newFault: LimitSourceFault = authentication ? .authentication
+            : .failing(backedOff: scheduler.backoff.isBackedOff)
+        if fault != newFault { fault = newFault }
         let shown = message + (scheduler.note.map { " (\($0))" } ?? "")
         if errorMessage != shown { errorMessage = shown }
         if first || message != lastLoggedError {
@@ -64,6 +70,7 @@ final class ChatGPTLimitsManager: ObservableObject {
         connected = !cookie.isEmpty
         windows = []
         errorMessage = nil
+        fault = nil
         refresh()
     }
 
@@ -73,6 +80,7 @@ final class ChatGPTLimitsManager: ObservableObject {
         connected = false
         windows = []
         errorMessage = nil
+        fault = nil
     }
 
     func refresh() {
@@ -100,12 +108,15 @@ final class ChatGPTLimitsManager: ObservableObject {
                 let code = (response as? HTTPURLResponse)?.statusCode ?? 0
                 guard code == 200, let data,
                       let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                    self.fail("Cookie rejected (expired?) — re-copy it")
+                    let auth = code == 401 || code == 403
+                    self.fail(auth ? "Cookie rejected (expired?) — re-copy it"
+                                   : "ChatGPT session check unavailable (HTTP \(code))", authentication: auth)
                     completion(nil); return
                 }
                 guard let token = obj["accessToken"] as? String, !token.isEmpty else {
                     // 200 with no token = signed out for this cookie's session.
-                    self.fail("Signed out on chatgpt.com — open ChatGPT in the browser, then re-copy the Cookie")
+                    self.fail("Signed out on chatgpt.com — open ChatGPT in the browser, then re-copy the Cookie",
+                              authentication: true)
                     completion(nil); return
                 }
                 completion(token)
@@ -130,9 +141,9 @@ final class ChatGPTLimitsManager: ObservableObject {
                     return
                 }
                 guard response.statusCode == 200, let data else {
-                    self.fail(response.statusCode == 401 || response.statusCode == 403
-                        ? "ChatGPT rejected the request (session expired?) — re-copy the Cookie"
-                        : "ChatGPT usage unavailable (HTTP \(response.statusCode))")
+                    let auth = response.statusCode == 401 || response.statusCode == 403
+                    self.fail(auth ? "ChatGPT rejected the request (session expired?) — re-copy the Cookie"
+                                   : "ChatGPT usage unavailable (HTTP \(response.statusCode))", authentication: auth)
                     return
                 }
                 self.parse(data)
@@ -202,7 +213,7 @@ final class ChatGPTLimitsManager: ObservableObject {
         let changed = !LimitWindow.displayEqual(windows, newWindows)
         if changed { windows = newWindows }
         if changed || recovered || lastUpdated == nil { lastUpdated = Date() }
-        if errorMessage != nil { errorMessage = nil }
+        if errorMessage != nil || fault != nil { errorMessage = nil; fault = nil }
         lastLoggedError = nil
         maybeNotify()
         if changed || recovered {

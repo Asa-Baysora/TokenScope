@@ -25,6 +25,32 @@ enum LimitSeverity: Equatable {
     }
 }
 
+/// What is wrong with a limit SOURCE (not with one window): set by the polling managers.
+enum LimitSourceFault: Equatable {
+    /// Cookie rejected / signed out / no org: nothing will work until the user reconnects.
+    case authentication
+    /// A poll failed for another reason (network, HTTP 5xx, bad payload). `backedOff` = the manager
+    /// is in its failure-backoff state (several consecutive failures), not just one blip after wake.
+    case failing(backedOff: Bool)
+}
+
+/// Why a rail reading is shown as old news. Each cause has its own wording and tap behavior.
+enum LimitStaleCause: Equatable {
+    case authentication   // "stale · reconnect", tap opens Settings → Connections
+    case resetPassed      // "reset passed · awaiting update", nothing to reconnect, tap does nothing
+    case updateFailed     // "last update failed" (after the manager's backoff threshold)
+
+    var railLine: String {
+        switch self {
+        case .authentication: return "stale · reconnect"
+        case .resetPassed: return "reset passed · awaiting update"
+        case .updateFailed: return "last update failed"
+        }
+    }
+    /// Tapping the cell opens Settings → Connections (where the error text lives).
+    var opensConnections: Bool { self != .resetPassed }
+}
+
 struct LimitRailReading: Identifiable, Equatable {
     let id: String
     let provider: LimitRailProvider
@@ -32,10 +58,10 @@ struct LimitRailReading: Identifiable, Equatable {
     let label: String
     let utilization: Double
     let resetsAt: Date?
-    /// The reading is old news: its source reported an error (expired cookie,
-    /// 401/403, backoff) or its reset time already passed, so the percentage is
-    /// the LAST value seen, not the current one. Render dimmed, never as live.
-    var stale = false
+    /// The reading is old news (see `LimitStaleCause`): the percentage is the LAST value seen, not
+    /// the current one. Render dimmed, never as live. nil = live.
+    var staleCause: LimitStaleCause? = nil
+    var stale: Bool { staleCause != nil }
     /// Short human reason for tooltips ("Session expired…"); nil when unknown.
     var staleNote: String? = nil
     /// Burn-rate projection (Claude windows only, from `LimitsManager.pace(for:)`); nil = no
@@ -58,12 +84,21 @@ enum LimitRailPresentation {
         }
     }
 
-    /// The one staleness rule shared by the rail and the menu-bar gauges: the
-    /// source has an error, or the window's reset time is already in the past.
-    static func isStale(resetsAt: Date?, sourceHasError: Bool, now: Date = Date()) -> Bool {
-        if sourceHasError { return true }
-        if let resetsAt, resetsAt <= now { return true }
-        return false
+    /// The one staleness rule shared by the rail and the menu-bar gauges. Order matters:
+    /// 1. an authentication fault always wins (reconnect is the only fix);
+    /// 2. a reset time in the past with no newer reading is "reset passed" (a local source has
+    ///    nothing to reconnect; the next observation replaces it);
+    /// 3. transient poll failures only count once the manager is in its failure-backoff state, so
+    ///    one failed poll after wake does not gray the rail.
+    static func staleCause(resetsAt: Date?, fault: LimitSourceFault?, now: Date = Date()) -> LimitStaleCause? {
+        if fault == .authentication { return .authentication }
+        if let resetsAt, resetsAt <= now { return .resetPassed }
+        if fault == .failing(backedOff: true) { return .updateFailed }
+        return nil
+    }
+
+    static func isStale(resetsAt: Date?, fault: LimitSourceFault?, now: Date = Date()) -> Bool {
+        staleCause(resetsAt: resetsAt, fault: fault, now: now) != nil
     }
 
     /// Reset line under a rail cell: "resets in 1h 59m" under 24 h, otherwise
@@ -86,22 +121,27 @@ enum LimitRailPresentation {
         return "resets " + f.string(from: date)
     }
 
-    /// "→100% ~15:40" under a rail cell (local time; weekday + time when not today). nil when
-    /// there is no pace or the reading is stale. `warn` = the projection lands before the reset,
-    /// i.e. the limit would actually bind (the view colors it amber); otherwise it is informational.
+    /// "→100% ~15:40" under a rail cell (local time; weekday + time when not today, date only when
+    /// more than 6 days away so a weekday is never ambiguous). Shown ONLY when the projection lands
+    /// before the window resets (`reachesBeforeReset == true`, i.e. the limit would actually bind);
+    /// otherwise — after the reset, unknown reset, no pace, or a stale reading — nil: a moment that
+    /// can never happen is not worth a line.
     static func paceText(_ pace: LimitPace?, stale: Bool, now: Date = Date(),
-                         calendar: Calendar = .current) -> (text: String, warn: Bool)? {
-        guard !stale, let pace else { return nil }
-        let warn = pace.reachesBeforeReset == true
-        if pace.projectedFullAt <= now { return ("→100% now", warn) }
+                         calendar: Calendar = .current) -> String? {
+        guard !stale, let pace, pace.reachesBeforeReset == true else { return nil }
+        if pace.projectedFullAt <= now { return "→100% now" }
         let f = DateFormatter()
         f.locale = Locale(identifier: "en_US_POSIX")
         f.calendar = calendar
         f.timeZone = calendar.timeZone
+        if pace.projectedFullAt.timeIntervalSince(now) > 6 * 86400 {
+            f.dateFormat = "d MMM"
+            return "→100% " + f.string(from: pace.projectedFullAt)
+        }
         // Another day: weekday + time, without the "~" (a four-cell rail has ~85 pt per line).
         let sameDay = calendar.isDate(pace.projectedFullAt, inSameDayAs: now)
         f.dateFormat = sameDay ? "HH:mm" : "EEE HH:mm"
-        return ("→100% " + (sameDay ? "~" : "") + f.string(from: pace.projectedFullAt), warn)
+        return "→100% " + (sameDay ? "~" : "") + f.string(from: pace.projectedFullAt)
     }
 
     /// Ties intentionally keep the first display-ordered cell stable.

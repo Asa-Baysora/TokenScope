@@ -138,36 +138,35 @@ struct TokenScopeApp: App {
         // uses the Codex domain.
         let items = Set(menuBarItemsRaw.split(separator: ",").map(String.init))
         let now = Date()
-        func stale(_ window: LimitWindow?, error: String?) -> Bool {
-            LimitRailPresentation.isStale(resetsAt: window?.resetsAt,
-                                          sourceHasError: error != nil, now: now)
+        func stale(_ window: LimitWindow?, fault: LimitSourceFault?) -> Bool {
+            LimitRailPresentation.isStale(resetsAt: window?.resetsAt, fault: fault, now: now)
         }
         var gauges: [MenuBarRender.Gauge] = []
         if items.contains("session"), let p = limits.sessionPercent {
             gauges.append(.init(origin: .claudeCode, period: "5h", pct: p,
-                                stale: stale(limits.windows.first { $0.id == "five_hour" }, error: limits.errorMessage)))
+                                stale: stale(limits.windows.first { $0.id == "five_hour" }, fault: limits.fault)))
         }
         if items.contains("weekly"), let p = limits.weeklyPercent {
             gauges.append(.init(origin: .claudeCode, period: "7d", pct: p,
-                                stale: stale(limits.windows.first { $0.id == "seven_day" }, error: limits.errorMessage)))
+                                stale: stale(limits.windows.first { $0.id == "seven_day" }, fault: limits.fault)))
         }
         // Codex gauges read whichever source is active (auto-prefer cookie when
         // connected, unless the user explicitly chose local).
         let codexSrc = UserDefaults.standard.string(forKey: "CodexSource") ?? ""
         let codexCookie = codexSrc == "cookie" || (codexSrc != "local" && chatGPTLimits.connected)
         let codexWindows = codexCookie ? chatGPTLimits.windows : openAILimits.windows
-        let codexError = codexCookie ? chatGPTLimits.errorMessage : nil
+        let codexError = codexCookie ? chatGPTLimits.fault : nil
         if items.contains("chatgptPrimary"),
            let p = codexCookie ? chatGPTLimits.primaryPercent : openAILimits.primaryPercent {
             let dur = (codexCookie ? chatGPTLimits.primaryDuration : openAILimits.primaryDuration) ?? ""
             gauges.append(.init(origin: .codex, period: dur, pct: p,
-                                stale: stale(codexWindows.first { $0.id == "codex-primary" }, error: codexError)))
+                                stale: stale(codexWindows.first { $0.id == "codex-primary" }, fault: codexError)))
         }
         if items.contains("chatgptSecondary"),
            let p = codexCookie ? chatGPTLimits.secondaryPercent : openAILimits.secondaryPercent {
             let dur = (codexCookie ? chatGPTLimits.secondaryDuration : openAILimits.secondaryDuration) ?? ""
             gauges.append(.init(origin: .codex, period: dur, pct: p,
-                                stale: stale(codexWindows.first { $0.id == "codex-secondary" }, error: codexError)))
+                                stale: stale(codexWindows.first { $0.id == "codex-secondary" }, fault: codexError)))
         }
         let wantTokens = items.contains("tokens") || gauges.isEmpty
         let tokens = wantTokens ? store.menuTitle(includeCache: includeCache) : nil
